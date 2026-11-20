@@ -1282,6 +1282,63 @@ mod tests {
     }
 
     #[test]
+    fn resolve_invisible_latest_falls_back_to_base() {
+        let base_ref = checkpoint_ref(
+            "P/J/generations/1/checkpoints/checkpoint-0000001/checkpoint-manifest.pb",
+        );
+        let latest_ref = checkpoint_ref(
+            "P/J/generations/2/checkpoints/checkpoint-0000002/checkpoint-manifest.pb",
+        );
+        let manifest = generation_manifest(Some(base_ref), Some(latest_ref.clone()));
+
+        let decision = resolve_candidate(
+            &manifest,
+            &latest_ref,
+            None,
+            None,
+            None,
+            ParentCheckpointStatus::NoParent,
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(decision, ResolveDecision::FallbackToBase);
+    }
+
+    #[test]
+    fn resolve_stale_generation_falls_back_to_parent_over_base() {
+        let base_ref = checkpoint_ref(
+            "P/J/generations/1/checkpoints/checkpoint-0000001/checkpoint-manifest.pb",
+        );
+        let parent_ref = checkpoint_ref(
+            "P/J/generations/2/checkpoints/checkpoint-0000002/checkpoint-manifest.pb",
+        );
+        let latest_ref = checkpoint_ref(
+            "P/J/generations/2/checkpoints/checkpoint-0000003/checkpoint-manifest.pb",
+        );
+        let manifest = generation_manifest(Some(base_ref), Some(latest_ref.clone()));
+        let checkpoint = checkpoint(3, Some(parent_ref.clone()), false);
+
+        let decision = resolve_candidate(
+            &manifest,
+            &latest_ref,
+            Some(&checkpoint),
+            None,
+            None,
+            ParentCheckpointStatus::ReadyCanonical,
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(
+            decision,
+            ResolveDecision::FallbackToParent {
+                checkpoint_ref: parent_ref
+            }
+        );
+    }
+
+    #[test]
     fn resolve_orphaned_candidate_stops_generation() {
         let loser_ref = checkpoint_ref(
             "P/J/generations/2/checkpoints/checkpoint-0000001/checkpoint-manifest.pb",
@@ -2092,6 +2149,315 @@ mod tests {
                 .await
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    async fn setup_crashed_gen2_manifest<S>(
+        store: &S,
+        pid: &PipelineId,
+        jid: &JobId,
+        gc_base: bool,
+    ) -> (GenerationManifest, CheckpointRef, CheckpointRef)
+    where
+        S: ProtocolStore + ?Sized,
+    {
+        let paths = ProtocolPaths::new(pid.clone(), jid.clone());
+
+        let GenerationInitialization::Initialized {
+            generation_manifest: gen1_manifest,
+            ..
+        } = initialize_generation(
+            store,
+            InitializeGenerationRequest {
+                pipeline_id: pid.clone(),
+                job_id: jid.clone(),
+                generation: Generation(1),
+                updated_at: from_micros(1),
+            },
+            true,
+        )
+        .await
+        .unwrap()
+        else {
+            panic!("expected Gen 1 initialization");
+        };
+
+        let cp1_ref = paths.checkpoint_manifest(Generation(1), Epoch(1));
+        let cp1 = checkpoint_for_generation(Generation(1), 1, None, false);
+        assert!(matches!(
+            publish_checkpoint(
+                store,
+                PublishCheckpointRequest {
+                    generation_manifest: &gen1_manifest,
+                    checkpoint_ref: &cp1_ref,
+                    checkpoint: &cp1,
+                    created_at: from_micros(1),
+                }
+            )
+            .await
+            .unwrap(),
+            CheckpointPublication::Ready { .. }
+        ));
+
+        let GenerationInitialization::Initialized {
+            generation_manifest: gen2_manifest,
+            ..
+        } = initialize_generation(
+            store,
+            InitializeGenerationRequest {
+                pipeline_id: pid.clone(),
+                job_id: jid.clone(),
+                generation: Generation(2),
+                updated_at: from_micros(2),
+            },
+            true,
+        )
+        .await
+        .unwrap()
+        else {
+            panic!("expected Gen 2 initialization");
+        };
+        assert_eq!(gen2_manifest.base_checkpoint_ref, Some(cp1_ref.clone()));
+
+        let mut parent = cp1_ref.clone();
+        for ep in 2..=14u64 {
+            let cref = paths.checkpoint_manifest(Generation(2), Epoch(ep));
+            let cp = checkpoint_for_generation(Generation(2), ep, Some(parent.clone()), false);
+            assert!(matches!(
+                publish_checkpoint(
+                    store,
+                    PublishCheckpointRequest {
+                        generation_manifest: &gen2_manifest,
+                        checkpoint_ref: &cref,
+                        checkpoint: &cp,
+                        created_at: from_micros(ep),
+                    }
+                )
+                .await
+                .unwrap(),
+                CheckpointPublication::Ready { .. }
+            ));
+            parent = cref;
+        }
+
+        if gc_base {
+            cleanup_leader_checkpoints(store, &paths, parent.clone(), Epoch(4))
+                .await
+                .unwrap();
+            assert!(store.read_bytes(&cp1_ref).await.unwrap().is_none());
+        }
+
+        let cp15_ref = paths.checkpoint_manifest(Generation(2), Epoch(15));
+        let cp15 = checkpoint_for_generation(Generation(2), 15, Some(parent.clone()), false);
+        put_protobuf(store, &cp15_ref, &cp15).await.unwrap();
+        let mut crashed_gen2: GenerationManifest =
+            read_json(store, &paths.generation_manifest(Generation(2)))
+                .await
+                .unwrap()
+                .unwrap();
+        crashed_gen2.latest_checkpoint_ref = Some(cp15_ref);
+        put_json(
+            store,
+            &paths.generation_manifest(Generation(2)),
+            &crashed_gen2,
+        )
+        .await
+        .unwrap();
+
+        (crashed_gen2, cp1_ref, parent)
+    }
+
+    struct SupersedeOnSecondCurrentGenRead {
+        inner: MemoryProtocolStore,
+        current_gen_path: CheckpointRef,
+        armed: std::sync::atomic::AtomicBool,
+        seen_first_read: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl ProtocolStore for SupersedeOnSecondCurrentGenRead {
+        async fn read_bytes(&self, path: &CheckpointRef) -> Result<Option<Vec<u8>>, StoreError> {
+            use std::sync::atomic::Ordering;
+
+            if self.armed.load(Ordering::SeqCst)
+                && *path == self.current_gen_path
+                && !self.seen_first_read.swap(true, Ordering::SeqCst)
+            {
+                return self.inner.read_bytes(path).await;
+            }
+            if self.armed.load(Ordering::SeqCst) && *path == self.current_gen_path {
+                let gen4 = CurrentGeneration::new(
+                    PipelineId::new("P"),
+                    JobId::new("J"),
+                    Generation(4),
+                    from_micros(4),
+                );
+                put_json(&self.inner, path, &gen4).await?;
+            }
+            self.inner.read_bytes(path).await
+        }
+
+        async fn put_bytes(&self, path: &CheckpointRef, bytes: Vec<u8>) -> Result<(), StoreError> {
+            self.inner.put_bytes(path, bytes).await
+        }
+
+        async fn create_bytes(
+            &self,
+            path: &CheckpointRef,
+            bytes: Vec<u8>,
+        ) -> Result<CreateResult<Vec<u8>>, StoreError> {
+            self.inner.create_bytes(path, bytes).await
+        }
+
+        async fn delete_object(&self, path: &CheckpointRef) -> Result<(), StoreError> {
+            self.inner.delete_object(path).await
+        }
+
+        async fn delete_directory(&self, path: &str) {
+            self.inner.delete_directory(path).await
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_generation_manifest_falls_back_to_parent_when_base_was_gc_deleted() {
+        let store = MemoryProtocolStore::default();
+        let pid = PipelineId::new("P");
+        let jid = JobId::new("J");
+        let (crashed_gen2, _base_ref, parent) =
+            setup_crashed_gen2_manifest(&store, &pid, &jid, true).await;
+
+        let resolution = resolve_generation_manifest(&store, &crashed_gen2, Generation(3))
+            .await
+            .unwrap();
+        assert_eq!(
+            resolution,
+            GenerationResolution::Ready {
+                checkpoint_ref: parent
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_generation_manifest_prefers_parent_over_intact_base() {
+        let store = MemoryProtocolStore::default();
+        let pid = PipelineId::new("P");
+        let jid = JobId::new("J");
+        let (crashed_gen2, base_ref, parent) =
+            setup_crashed_gen2_manifest(&store, &pid, &jid, false).await;
+
+        assert!(store.read_bytes(&base_ref).await.unwrap().is_some());
+        assert_ne!(parent, base_ref);
+
+        let resolution = resolve_generation_manifest(&store, &crashed_gen2, Generation(3))
+            .await
+            .unwrap();
+        assert_eq!(
+            resolution,
+            GenerationResolution::Ready {
+                checkpoint_ref: parent
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn initialize_generation_returns_stale_when_superseded_before_manifest_write() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let pid = PipelineId::new("P");
+        let jid = JobId::new("J");
+        let paths = ProtocolPaths::new(pid.clone(), jid.clone());
+        let store = SupersedeOnSecondCurrentGenRead {
+            inner: MemoryProtocolStore::default(),
+            current_gen_path: paths.current_generation(),
+            armed: AtomicBool::new(false),
+            seen_first_read: AtomicBool::new(false),
+        };
+
+        setup_crashed_gen2_manifest(&store, &pid, &jid, true).await;
+
+        store.armed.store(true, Ordering::SeqCst);
+        let init3 = initialize_generation(
+            &store,
+            InitializeGenerationRequest {
+                pipeline_id: pid,
+                job_id: jid,
+                generation: Generation(3),
+                updated_at: from_micros(3),
+            },
+            true,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            init3,
+            GenerationInitialization::StaleGeneration {
+                current_generation: Generation(4)
+            }
+        );
+        assert!(
+            read_json::<_, GenerationManifest>(
+                &store.inner,
+                &paths.generation_manifest(Generation(3))
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn initialize_generation_worker_leader_returns_stale_when_superseded_before_manifest_write()
+     {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let pid = PipelineId::new("P");
+        let jid = JobId::new("J");
+        let paths = ProtocolPaths::new(pid.clone(), jid.clone());
+        let store = SupersedeOnSecondCurrentGenRead {
+            inner: MemoryProtocolStore::default(),
+            current_gen_path: paths.current_generation(),
+            armed: AtomicBool::new(false),
+            seen_first_read: AtomicBool::new(false),
+        };
+
+        setup_crashed_gen2_manifest(&store, &pid, &jid, true).await;
+        put_json(
+            &store.inner,
+            &paths.current_generation(),
+            &CurrentGeneration::new(pid.clone(), jid.clone(), Generation(3), from_micros(3)),
+        )
+        .await
+        .unwrap();
+
+        store.armed.store(true, Ordering::SeqCst);
+        let init3 = initialize_generation(
+            &store,
+            InitializeGenerationRequest {
+                pipeline_id: pid,
+                job_id: jid,
+                generation: Generation(3),
+                updated_at: from_micros(3),
+            },
+            false,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            init3,
+            GenerationInitialization::StaleGeneration {
+                current_generation: Generation(4)
+            }
+        );
+        assert!(
+            read_json::<_, GenerationManifest>(
+                &store.inner,
+                &paths.generation_manifest(Generation(3))
+            )
+            .await
+            .unwrap()
+            .is_none()
         );
     }
 }

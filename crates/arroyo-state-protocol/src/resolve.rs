@@ -28,6 +28,8 @@ pub enum ResolveDecision {
     },
     /// The candidate exists but has not claimed its epoch; the current generation may claim it.
     ClaimUnclaimed { checkpoint_ref: CheckpointRef },
+    /// The latest candidate is unclaimed in a stale generation; try its parent checkpoint instead.
+    FallbackToParent { checkpoint_ref: CheckpointRef },
     /// The latest candidate is unusable; try the generation's base checkpoint instead.
     FallbackToBase,
     /// The candidate lost epoch ownership to another checkpoint and this generation must stop.
@@ -57,7 +59,7 @@ pub enum EpochClaimOutcome {
 /// The generation manifest's latest/base pointer is only a candidate. This
 /// function checks the epoch record and commit marker to decide whether the
 /// checkpoint is ready, needs commit replay, should be claimed by the current
-/// generation, should fall back to the base checkpoint, or is orphaned.
+/// generation, should fall back to its parent or the base checkpoint, or is orphaned.
 pub fn resolve_candidate(
     manifest: &GenerationManifest,
     candidate_ref: &CheckpointRef,
@@ -75,9 +77,8 @@ pub fn resolve_candidate(
         return Ok(ResolveDecision::FallbackToBase);
     };
 
-    if checkpoint_parent_checkpoint_ref(checkpoint)?.is_some()
-        && parent_status != ParentCheckpointStatus::ReadyCanonical
-    {
+    let parent_ref = checkpoint_parent_checkpoint_ref(checkpoint)?;
+    if parent_ref.is_some() && parent_status != ParentCheckpointStatus::ReadyCanonical {
         return Ok(ResolveDecision::Failed(
             ResolveFailure::ParentNotReadyCanonical,
         ));
@@ -108,6 +109,8 @@ pub fn resolve_candidate(
         CheckpointState::Unclaimed => {
             if manifest.base_checkpoint_ref.as_ref() == Some(candidate_ref) {
                 ResolveDecision::Failed(ResolveFailure::UnclaimedBase)
+            } else if let Some(checkpoint_ref) = parent_ref {
+                ResolveDecision::FallbackToParent { checkpoint_ref }
             } else {
                 ResolveDecision::FallbackToBase
             }
