@@ -1,6 +1,5 @@
 use crate::logical::{LogicalEdgeType, LogicalGraph};
 use petgraph::prelude::*;
-use petgraph::visit::NodeRef;
 use std::mem;
 
 pub trait Optimizer {
@@ -18,19 +17,16 @@ pub trait Optimizer {
 pub struct ChainingOptimizer {}
 
 fn remove_in_place<N, E>(graph: &mut DiGraph<N, E>, node: NodeIndex) {
-    let incoming = graph.edges_directed(node, Incoming).next().unwrap();
+    let parent = graph
+        .edges_directed(node, Incoming)
+        .next()
+        .unwrap()
+        .source();
 
-    let parent = incoming.source().id();
-    let incoming = incoming.id();
-    graph.remove_edge(incoming);
-
-    let outgoing: Vec<_> = graph
-        .edges_directed(node, Outgoing)
-        .map(|e| (e.id(), e.target().id()))
-        .collect();
-
-    for (edge, target) in outgoing {
-        let weight = graph.remove_edge(edge).unwrap();
+    // Read a fresh index each time because removing an edge can move another edge.
+    while let Some(edge) = graph.edges_directed(node, Outgoing).next() {
+        let target = edge.target();
+        let weight = graph.remove_edge(edge.id()).unwrap();
         graph.add_edge(parent, target, weight);
     }
 
@@ -178,5 +174,39 @@ mod tests {
             vec!["a", "b", "c"]
         );
         assert_eq!(chain.edges, vec![ab_schema, bc_schema]);
+    }
+
+    #[test]
+    fn preserves_branches_when_merging_into_chain() {
+        let mut graph = LogicalGraph::new();
+        let watermark = graph.add_node(node(0, "watermark", OperatorName::ExpressionWatermark));
+        let projection = graph.add_node(node(1, "projection", OperatorName::Projection));
+        let left = graph.add_node(node(2, "left", OperatorName::ConnectorSink));
+        let right = graph.add_node(node(3, "right", OperatorName::ConnectorSink));
+
+        let [input, left_edge, right_edge] =
+            ["input", "left_output", "right_output"].map(|name| LogicalEdge {
+                edge_type: LogicalEdgeType::Forward,
+                schema: schema(name),
+            });
+        graph.add_edge(watermark, projection, input);
+        graph.add_edge(projection, left, left_edge.clone());
+        graph.add_edge(projection, right, right_edge.clone());
+
+        ChainingOptimizer {}.optimize(&mut graph);
+
+        let chain = graph
+            .node_indices()
+            .find(|&i| graph[i].operator_chain.operators.len() == 2)
+            .expect("watermark and projection should form a chain");
+        let mut outputs: Vec<_> = graph
+            .edges(chain)
+            .map(|edge| {
+                let sink = graph[edge.target()].operator_chain.first();
+                (sink.operator_id.as_str(), edge.weight())
+            })
+            .collect();
+        outputs.sort_by_key(|(sink, _)| *sink);
+        assert_eq!(outputs, [("left", &left_edge), ("right", &right_edge)]);
     }
 }
