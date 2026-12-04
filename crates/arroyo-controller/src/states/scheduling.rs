@@ -225,10 +225,11 @@ async fn get_and_register_checkpoint_info_leader<'a>(
                 | GenerationRecovery::ReplayCommit { checkpoint_ref, .. },
             ..
         } => Some(checkpoint_ref),
-        GenerationInitialization::StaleGeneration { .. } => {
-            unreachable!(
-                "cannot end up with stale generation given that we updated the generation\
-            instead of checking it"
+        GenerationInitialization::StaleGeneration { current_generation } => {
+            bail!(
+                "generation {} was superseded by {:?} during initialization",
+                ctx.status.generation,
+                current_generation
             );
         }
         GenerationInitialization::StopOrphaned { canonical_ref } => {

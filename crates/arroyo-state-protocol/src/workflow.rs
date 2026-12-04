@@ -218,8 +218,10 @@ pub enum CommitAuthorization {
 /// record to the canonical checkpoint so replacement generations do not wedge on
 /// the same losing manifest.
 ///
-/// If `update_current_generation` is set, this method will write the current generation
-/// file. If not set, it will read the current generation and enforce conformance.
+/// If `update_current_generation` is set, this method writes the current generation
+/// file; otherwise it reads the current generation and enforces conformance. In both
+/// cases, staleness is re-checked before writing `generation-manifest.json`, returning
+/// [`GenerationInitialization::StaleGeneration`] if another generation superseded it.
 pub async fn initialize_generation<S>(
     store: &S,
     request: InitializeGenerationRequest,
@@ -277,6 +279,15 @@ where
             return Ok(GenerationInitialization::Failed(failure.clone()));
         }
     };
+
+    if let Some(current) =
+        read_json::<_, CurrentGeneration>(store, &paths.current_generation()).await?
+        && current.generation != request.generation
+    {
+        return Ok(GenerationInitialization::StaleGeneration {
+            current_generation: current.generation,
+        });
+    }
 
     let generation_manifest = GenerationManifest::new(
         request.pipeline_id,
@@ -644,6 +655,9 @@ where
         .await?
         {
             CandidateResolution::Done(resolution) => return Ok(resolution),
+            CandidateResolution::FallbackTo(next_ref) => {
+                candidate_ref = next_ref;
+            }
             CandidateResolution::FallbackToBase => {
                 let Some(base_checkpoint_ref) = &manifest.base_checkpoint_ref else {
                     return Ok(GenerationResolution::Failed(ResolveFailure::NoCandidate));
@@ -658,6 +672,7 @@ where
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CandidateResolution {
     Done(GenerationResolution),
+    FallbackTo(CheckpointRef),
     FallbackToBase,
 }
 
@@ -723,6 +738,9 @@ where
         ResolveDecision::Failed(failure) => Ok(CandidateResolution::Done(
             GenerationResolution::Failed(failure),
         )),
+        ResolveDecision::FallbackToParent { checkpoint_ref } => {
+            Ok(CandidateResolution::FallbackTo(checkpoint_ref))
+        }
         ResolveDecision::FallbackToBase => Ok(CandidateResolution::FallbackToBase),
         ResolveDecision::ClaimUnclaimed { checkpoint_ref } => {
             let checkpoint = checkpoint.expect("unclaimed checkpoints must have a manifest");
