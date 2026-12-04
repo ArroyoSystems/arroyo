@@ -17,13 +17,11 @@ pub trait Optimizer {
 pub struct ChainingOptimizer {}
 
 fn remove_in_place<N, E>(graph: &mut DiGraph<N, E>, node: NodeIndex) {
-    let parent = graph
-        .edges_directed(node, Incoming)
-        .next()
-        .unwrap()
-        .source();
+    let incoming = graph.edges_directed(node, Incoming).next().unwrap();
+    let parent = incoming.source();
+    graph.remove_edge(incoming.id()).unwrap();
 
-    // Read a fresh index each time because removing an edge can move another edge.
+    // read a fresh index each time because removing an edge can move another edge
     while let Some(edge) = graph.edges_directed(node, Outgoing).next() {
         let target = edge.target();
         let weight = graph.remove_edge(edge.id()).unwrap();
