@@ -374,13 +374,7 @@ where
         return Ok(RecoverySearch::Failed(ResolveFailure::InvisibleBase));
     };
 
-    if parent_status(store, paths, Some(&checkpoint)).await?
-        == ParentCheckpointStatus::NotReadyCanonical
-    {
-        return Ok(RecoverySearch::Failed(
-            ResolveFailure::ParentNotReadyCanonical,
-        ));
-    }
+    checkpoint_parent_checkpoint_ref(&checkpoint)?;
 
     let epoch_record: Option<EpochRecord> =
         read_json(store, &paths.epoch_record(Epoch(checkpoint.epoch))).await?;
@@ -672,10 +666,13 @@ where
     S: ProtocolStore + ?Sized,
 {
     let checkpoint: Option<CheckpointManifest> = read_protobuf(store, candidate_ref).await?;
-    let parent_status = parent_status(store, paths, checkpoint.as_ref()).await?;
     let epoch_record = match &checkpoint {
         Some(checkpoint) => read_json(store, &paths.epoch_record(Epoch(checkpoint.epoch))).await?,
         None => None,
+    };
+    let parent_status = match (&checkpoint, &epoch_record) {
+        (Some(checkpoint), None) => parent_status(store, paths, Some(checkpoint)).await?,
+        _ => ParentCheckpointStatus::NotReadyCanonical,
     };
     let committed_marker = match (&checkpoint, &epoch_record) {
         (Some(checkpoint), Some(_)) if checkpoint.needs_commit => {
