@@ -1,4 +1,4 @@
-use anyhow::{Context as _, bail};
+use anyhow::{Context as _, anyhow, bail};
 use async_trait::async_trait;
 use bincode::{Decode, Encode};
 use futures::FutureExt;
@@ -52,7 +52,16 @@ pub struct KafkaState {
 }
 
 impl KafkaSourceFunc {
-    async fn get_consumer(&mut self, ctx: &mut SourceContext) -> anyhow::Result<StreamConsumer> {
+    /// Creates the consumer, assigns our partitions and returns, for every assigned
+    /// partition, the offset of the next record that will be read from it.
+    ///
+    /// Every assigned partition gets a concrete position here, even the ones that
+    /// will not receive a record during this run, so that every checkpoint describes
+    /// the complete assignment (see the checkpoint handling in `run_int`).
+    async fn get_consumer(
+        &mut self,
+        ctx: &mut SourceContext,
+    ) -> anyhow::Result<(StreamConsumer, HashMap<i32, i64>)> {
         info!("Creating kafka consumer for {}", self.bootstrap_servers);
         let mut client_config = ClientConfig::new();
 
@@ -147,7 +156,68 @@ impl KafkaSourceFunc {
 
         consumer.assign(&topic_partitions)?;
 
-        Ok(consumer)
+        let mut next_offsets = HashMap::new();
+        for ((_, partition), offset) in &our_partitions {
+            let next = self
+                .resolve_start_offset(&consumer, *partition, offset)
+                .with_context(|| {
+                    format!(
+                        "resolving start offset for {}-{} assigned at {:?}",
+                        self.topic, partition, offset
+                    )
+                })?;
+            next_offsets.insert(*partition, next);
+        }
+
+        info!(
+            "resolved start offsets for {}-{}: {:?}",
+            self.topic, ctx.task_info.task_index, next_offsets
+        );
+
+        Ok((consumer, next_offsets))
+    }
+
+    /// Translates the offset a partition was assigned at, which may be a logical one
+    /// (beginning, end, stored), into the concrete offset of the next record the
+    /// consumer will read from it. This is the value the checkpoint records for a
+    /// partition that receives no record during the run.
+    fn resolve_start_offset(
+        &self,
+        consumer: &StreamConsumer,
+        partition: i32,
+        offset: &Offset,
+    ) -> anyhow::Result<i64> {
+        let timeout = Duration::from_secs(30);
+        let watermarks = || consumer.fetch_watermarks(&self.topic, partition, timeout);
+
+        Ok(match offset {
+            Offset::Offset(o) => *o,
+            Offset::Beginning => watermarks()?.0,
+            Offset::End => watermarks()?.1,
+            Offset::OffsetTail(n) => (watermarks()?.1 - n).max(0),
+            Offset::Stored => {
+                let mut tpl = TopicPartitionList::new();
+                tpl.add_partition(&self.topic, partition);
+                let committed = consumer.committed_offsets(tpl, timeout)?;
+                match committed.elements().first().map(|e| e.offset()) {
+                    Some(Offset::Offset(o)) => o,
+                    _ => {
+                        // Nothing committed for this group: librdkafka falls back to
+                        // `auto.offset.reset`, whose default is the end of the partition.
+                        let (low, high) = watermarks()?;
+                        match self
+                            .client_configs
+                            .get("auto.offset.reset")
+                            .map(|s| s.as_str())
+                        {
+                            Some("earliest") | Some("smallest") | Some("beginning") => low,
+                            _ => high,
+                        }
+                    }
+                }
+            }
+            other => return Err(anyhow!("unsupported start offset {:?}", other)),
+        })
     }
 
     async fn run_int(
@@ -155,13 +225,15 @@ impl KafkaSourceFunc {
         ctx: &mut SourceContext,
         collector: &mut SourceCollector,
     ) -> DataflowResult<SourceFinishType> {
-        let consumer = self
+        // `offsets` holds, for every assigned partition, the offset of the next record
+        // to read. It starts fully populated from the restored state (or from the
+        // resolved start offsets) and is advanced by every record received.
+        let (consumer, mut offsets) = self
             .get_consumer(ctx)
             .await
             .context("creating kafka consumer")?;
 
         let rate_limiter = GovernorRateLimiter::direct(Quota::per_second(self.messages_per_second));
-        let mut offsets = HashMap::new();
 
         if consumer.assignment().unwrap().count() == 0 {
             warn!(
@@ -227,7 +299,7 @@ impl KafkaSourceFunc {
                                     collector.flush_buffer().await?;
                                 }
 
-                                offsets.insert(msg.partition(), msg.offset());
+                                offsets.insert(msg.partition(), msg.offset() + 1);
                                 rate_limiter.until_ready().await;
                             }
                         },
@@ -245,20 +317,28 @@ impl KafkaSourceFunc {
                     match control_message {
                         Some(ControlMessage::Checkpoint(c)) => {
                             debug!("starting checkpointing {}", ctx.task_info.task_index);
+                            // Every assigned partition is written on every checkpoint, whether or
+                            // not it received a record during this run. The table is regenerated
+                            // at each epoch, so a partition left out here would be absent from the
+                            // checkpoint and would restore at the beginning of the topic.
                             let mut topic_partitions = TopicPartitionList::new();
                             let s = ctx.table_manager.get_global_keyed_state("k").await?;
-                            for (partition, offset) in &offsets {
+                            for (partition, next_offset) in &offsets {
                                 s.insert(*partition, KafkaState {
                                     partition: *partition,
-                                    offset: *offset + 1,
+                                    offset: *next_offset,
                                 }).await;
                                 topic_partitions.add_partition_offset(
-                                    &self.topic, *partition, Offset::Offset(*offset)).unwrap();
+                                    &self.topic, *partition, Offset::Offset(*next_offset)).unwrap();
                             }
+                            debug!("checkpointing kafka offsets for {}-{}: {:?}",
+                                self.topic, ctx.task_info.task_index, offsets);
 
+                            // The committed group offset is only used for progress tracking (the
+                            // position that matters is the one in state), so a failure here is
+                            // not fatal. The commit is asynchronous: its outcome is reported by
+                            // `Context::commit_callback`.
                             if let Err(e) = consumer.commit(&topic_partitions, CommitMode::Async) {
-                                // This is just used for progress tracking for metrics, so it's not a fatal error if it
-                                // fails. The actual offset is stored in state.
                                 warn!("Failed to commit offset to Kafka {:?}", e);
                             }
                             if self.start_checkpoint(c, ctx, collector).await {
