@@ -710,3 +710,112 @@ async fn test_kafka_silent_partition_keeps_restored_position() {
     );
     reader.stop().await;
 }
+
+/// Partitions missing from the restored state: the group's committed offset comes first,
+/// then the watermarks, according to whether a state was restored (new partition), the
+/// `source.offset` mode and `auto.offset.reset`.
+#[tokio::test]
+async fn test_kafka_resolve_missing_start_offsets() {
+    use super::{StartOrigin, resolve_missing_start_offsets};
+    use rdkafka::consumer::{BaseConsumer, CommitMode, Consumer};
+    use rdkafka::{ClientConfig, Offset, TopicPartitionList};
+
+    let mut kafka_topic_tester = KafkaTopicTester {
+        topic: format!("__arroyo-source-test-resolve-{}", random::<u64>()),
+        server: "0.0.0.0:9092".to_string(),
+        group_id: None,
+        partitions: 3,
+        offset_mode: SourceOffset::Group,
+    };
+    kafka_topic_tester.create_topic().await;
+    let mut producer = kafka_topic_tester.get_producer();
+    for p in 0..3 {
+        for i in 0u64..5 {
+            producer.send_data_to(p, TestData { i });
+        }
+    }
+
+    let group = format!("test-resolve-group-{}", random::<u64>());
+    let mut config = ClientConfig::new();
+    config
+        .set("bootstrap.servers", &kafka_topic_tester.server)
+        .set("enable.auto.commit", "false")
+        .set("group.id", &group);
+
+    // the group has committed partition 0 at offset 3, nothing for 1 and 2
+    let committer: BaseConsumer = config.create().unwrap();
+    let mut tpl = TopicPartitionList::new();
+    tpl.add_partition_offset(&kafka_topic_tester.topic, 0, Offset::Offset(3))
+        .unwrap();
+    committer.commit(&tpl, CommitMode::Sync).unwrap();
+    drop(committer);
+
+    let topic = kafka_topic_tester.topic.clone();
+    let resolve_with =
+        |missing: Vec<i32>, mode: SourceOffset, max_state: Option<i32>, reset: Option<&str>| {
+            resolve_missing_start_offsets(
+                config.clone(),
+                Context::new(None),
+                topic.clone(),
+                missing,
+                mode,
+                max_state,
+                reset.map(|s| s.to_string()),
+            )
+        };
+    let resolve = |mode: SourceOffset, has_state: bool, reset: Option<&str>| {
+        // with a restored state holding partition 0 only
+        resolve_with(vec![0, 1, 2], mode, has_state.then_some(0), reset)
+    };
+
+    // fresh pipeline in group mode, librdkafka default reset (latest)
+    let r = resolve(SourceOffset::Group, false, None).await.unwrap();
+    assert_eq!(r[&0], (3, StartOrigin::GroupCommit));
+    assert_eq!(r[&1], (5, StartOrigin::ResetLatest));
+    assert_eq!(r[&2], (5, StartOrigin::ResetLatest));
+
+    // fresh pipeline in group mode, reset = earliest
+    let r = resolve(SourceOffset::Group, false, Some("earliest"))
+        .await
+        .unwrap();
+    assert_eq!(r[&0], (3, StartOrigin::GroupCommit));
+    assert_eq!(r[&1], (0, StartOrigin::ResetEarliest));
+
+    // a state was restored: an uncommitted missing partition is new, read from its
+    // beginning; a committed one restores at its commit, never at the beginning
+    let r = resolve(SourceOffset::Group, true, None).await.unwrap();
+    assert_eq!(r[&0], (3, StartOrigin::GroupCommit));
+    assert_eq!(r[&1], (0, StartOrigin::NewPartition));
+
+    // same with source.offset = latest: the commit still wins over the beginning
+    let r = resolve(SourceOffset::Latest, true, None).await.unwrap();
+    assert_eq!(r[&0], (3, StartOrigin::GroupCommit));
+    assert_eq!(r[&2], (0, StartOrigin::NewPartition));
+
+    // fresh pipeline with an explicit source.offset ignores the group
+    let r = resolve(SourceOffset::Latest, false, None).await.unwrap();
+    assert_eq!(r[&0], (5, StartOrigin::SourceOffsetLatest));
+    let r = resolve(SourceOffset::Earliest, false, None).await.unwrap();
+    assert_eq!(r[&1], (0, StartOrigin::SourceOffsetEarliest));
+
+    // a state holding partition 2 and missing partition 1: ids are contiguous, so 1 is
+    // not new, its position was lost
+    let r = resolve_with(vec![1], SourceOffset::Group, Some(2), None)
+        .await
+        .unwrap();
+    assert_eq!(r[&1], (0, StartOrigin::LostPosition));
+    // a state holding only partition 0: partition 2 is above it, a new partition
+    let r = resolve_with(vec![2], SourceOffset::Group, Some(0), None)
+        .await
+        .unwrap();
+    assert_eq!(r[&2], (0, StartOrigin::NewPartition));
+
+    // reset = error refuses to choose for an uncommitted partition
+    let err = resolve(SourceOffset::Group, false, Some("error"))
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("auto.offset.reset = error"),
+        "unexpected error: {err:#}"
+    );
+}

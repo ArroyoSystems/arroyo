@@ -924,16 +924,6 @@ impl KafkaTester {
     }
 }
 
-impl SourceOffset {
-    fn get_offset(&self) -> Offset {
-        match self {
-            SourceOffset::Earliest => Offset::Beginning,
-            SourceOffset::Latest => Offset::End,
-            SourceOffset::Group => Offset::Stored,
-        }
-    }
-}
-
 pub fn client_configs(
     connection: &KafkaConfig,
     table: Option<KafkaTable>,
