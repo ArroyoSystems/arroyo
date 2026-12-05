@@ -658,13 +658,6 @@ where
             CandidateResolution::FallbackTo(next_ref) => {
                 candidate_ref = next_ref;
             }
-            CandidateResolution::FallbackToBase => {
-                let Some(base_checkpoint_ref) = &manifest.base_checkpoint_ref else {
-                    return Ok(GenerationResolution::Failed(ResolveFailure::NoCandidate));
-                };
-
-                candidate_ref = base_checkpoint_ref.clone();
-            }
         }
     }
 }
@@ -673,7 +666,6 @@ where
 enum CandidateResolution {
     Done(GenerationResolution),
     FallbackTo(CheckpointRef),
-    FallbackToBase,
 }
 
 async fn resolve_candidate_from_store<S>(
@@ -741,7 +733,12 @@ where
         ResolveDecision::FallbackToParent { checkpoint_ref } => {
             Ok(CandidateResolution::FallbackTo(checkpoint_ref))
         }
-        ResolveDecision::FallbackToBase => Ok(CandidateResolution::FallbackToBase),
+        ResolveDecision::FallbackToBase => match &manifest.base_checkpoint_ref {
+            Some(base_ref) => Ok(CandidateResolution::FallbackTo(base_ref.clone())),
+            None => Ok(CandidateResolution::Done(GenerationResolution::Failed(
+                ResolveFailure::NoCandidate,
+            ))),
+        },
         ResolveDecision::ClaimUnclaimed { checkpoint_ref } => {
             let checkpoint = checkpoint.expect("unclaimed checkpoints must have a manifest");
             let outcome = claim_epoch_record(
