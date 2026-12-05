@@ -3,7 +3,7 @@ use async_trait::async_trait;
 use bincode::{Decode, Encode};
 use futures::FutureExt;
 use governor::{Quota, RateLimiter as GovernorRateLimiter};
-use rdkafka::consumer::{CommitMode, Consumer};
+use rdkafka::consumer::{BaseConsumer, CommitMode, Consumer};
 use rdkafka::{ClientConfig, Message as KMessage, Offset, TopicPartitionList};
 use std::collections::HashMap;
 use std::num::NonZeroU32;
@@ -52,7 +52,16 @@ pub struct KafkaState {
 }
 
 impl KafkaSourceFunc {
-    async fn get_consumer(&mut self, ctx: &mut SourceContext) -> anyhow::Result<StreamConsumer> {
+    /// Creates the consumer, assigns our partitions and returns, for every assigned
+    /// partition, the offset of the next record that will be read from it.
+    ///
+    /// Every assigned partition gets a concrete position here, even the ones that
+    /// will not receive a record during this run, so that every checkpoint describes
+    /// the complete assignment (see the checkpoint handling in `run_int`).
+    async fn get_consumer(
+        &mut self,
+        ctx: &mut SourceContext,
+    ) -> anyhow::Result<(StreamConsumer, HashMap<i32, i64>)> {
         info!("Creating kafka consumer for {}", self.bootstrap_servers);
         let mut client_config = ClientConfig::new();
 
@@ -111,43 +120,89 @@ impl KafkaSourceFunc {
 
         info!("Fetched metadata for topic {}", self.topic);
 
-        let our_partitions: HashMap<_, _> = {
-            let partitions = metadata.topics()[0].partitions();
-            partitions
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| {
-                    i % ctx.task_info.parallelism as usize == ctx.task_info.task_index as usize
-                })
-                .map(|(_, p)| {
-                    let offset = state
-                        .get(&p.id())
-                        .map(|s| Offset::Offset(s.offset))
-                        .unwrap_or_else(|| {
-                            if has_state {
-                                // if we've restored partitions and we don't know about this one, that means it's
-                                // new, and we want to start from the beginning so we don't drop data
-                                Offset::Beginning
-                            } else {
-                                self.offset_mode.get_offset()
-                            }
-                        });
+        let our_partitions: Vec<i32> = metadata.topics()[0]
+            .partitions()
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| {
+                i % ctx.task_info.parallelism as usize == ctx.task_info.task_index as usize
+            })
+            .map(|(_, p)| p.id())
+            .collect();
 
-                    ((self.topic.clone(), p.id()), offset)
-                })
-                .collect()
-        };
+        // Every assigned partition gets a concrete next offset before the consumer is
+        // assigned, so that every checkpoint describes the complete assignment (see the
+        // checkpoint handling in `run_int`). Resolution order:
+        //   1. the restored state, which needs no network call: this is the steady
+        //      state, every partition of a pipeline that has checkpointed at least once;
+        //   2. for partitions missing from the state, the consumer group's committed
+        //      offset, read in one call for all of them;
+        //   3. for what is left, the broker watermarks, see `resolve_missing_start_offsets`.
+        let mut next_offsets: HashMap<i32, i64> = HashMap::new();
+        let mut origins: Vec<(i32, StartOrigin)> = vec![];
+        let mut missing = vec![];
+        // `state` is the operator's global table: it holds the partitions of every
+        // subtask, so `has_state` and `max_state_partition` describe the whole operator,
+        // not only this subtask.
+        let max_state_partition = state.keys().max().copied();
+        for partition in &our_partitions {
+            match state.get(partition) {
+                Some(s) => {
+                    next_offsets.insert(*partition, s.offset);
+                    origins.push((*partition, StartOrigin::State));
+                }
+                None => missing.push(*partition),
+            }
+        }
 
+        if !missing.is_empty() {
+            let resolved = resolve_missing_start_offsets(
+                client_config.clone(),
+                self.context.clone(),
+                self.topic.clone(),
+                missing,
+                self.offset_mode,
+                max_state_partition,
+                self.client_configs.get("auto.offset.reset").cloned(),
+            )
+            .await
+            .with_context(|| format!("resolving start offsets for {}", self.topic))?;
+            for (partition, (offset, origin)) in resolved {
+                next_offsets.insert(partition, offset);
+                origins.push((partition, origin));
+            }
+        }
+
+        origins.sort_by_key(|(p, _)| *p);
+        for (partition, origin) in &origins {
+            START_ORIGIN_COUNTER
+                .with_label_values(&[self.topic.as_str(), origin.label()])
+                .inc();
+            if has_state && !matches!(origin, StartOrigin::State | StartOrigin::GroupCommit) {
+                warn!(
+                    "partition {}-{} restored without a checkpointed or committed position: {:?} at {}",
+                    self.topic, partition, origin, next_offsets[partition]
+                );
+            }
+        }
         info!(
-            "partition map for {}-{}: {:?}",
-            self.topic, ctx.task_info.task_index, our_partitions
+            "start offsets for {}-{}: {:?}",
+            self.topic,
+            ctx.task_info.task_index,
+            origins
+                .iter()
+                .map(|(p, origin)| (*p, next_offsets[p], *origin))
+                .collect::<Vec<_>>()
         );
 
-        let topic_partitions = TopicPartitionList::from_topic_map(&our_partitions)?;
-
+        let assignment: HashMap<_, _> = next_offsets
+            .iter()
+            .map(|(p, o)| ((self.topic.clone(), *p), Offset::Offset(*o)))
+            .collect();
+        let topic_partitions = TopicPartitionList::from_topic_map(&assignment)?;
         consumer.assign(&topic_partitions)?;
 
-        Ok(consumer)
+        Ok((consumer, next_offsets))
     }
 
     async fn run_int(
@@ -155,13 +210,15 @@ impl KafkaSourceFunc {
         ctx: &mut SourceContext,
         collector: &mut SourceCollector,
     ) -> DataflowResult<SourceFinishType> {
-        let consumer = self
+        // `offsets` holds, for every assigned partition, the offset of the next record
+        // to read. It starts fully populated from the restored state (or from the
+        // resolved start offsets) and is advanced by every record received.
+        let (consumer, mut offsets) = self
             .get_consumer(ctx)
             .await
             .context("creating kafka consumer")?;
 
         let rate_limiter = GovernorRateLimiter::direct(Quota::per_second(self.messages_per_second));
-        let mut offsets = HashMap::new();
 
         if consumer.assignment().unwrap().count() == 0 {
             warn!(
@@ -227,7 +284,7 @@ impl KafkaSourceFunc {
                                     collector.flush_buffer().await?;
                                 }
 
-                                offsets.insert(msg.partition(), msg.offset());
+                                offsets.insert(msg.partition(), msg.offset() + 1);
                                 rate_limiter.until_ready().await;
                             }
                         },
@@ -245,20 +302,28 @@ impl KafkaSourceFunc {
                     match control_message {
                         Some(ControlMessage::Checkpoint(c)) => {
                             debug!("starting checkpointing {}", ctx.task_info.task_index);
+                            // Every assigned partition is written on every checkpoint, whether or
+                            // not it received a record during this run. The table is regenerated
+                            // at each epoch, so a partition left out here would be absent from the
+                            // checkpoint and would restore at the beginning of the topic.
                             let mut topic_partitions = TopicPartitionList::new();
                             let s = ctx.table_manager.get_global_keyed_state("k").await?;
-                            for (partition, offset) in &offsets {
+                            for (partition, next_offset) in &offsets {
                                 s.insert(*partition, KafkaState {
                                     partition: *partition,
-                                    offset: *offset + 1,
+                                    offset: *next_offset,
                                 }).await;
                                 topic_partitions.add_partition_offset(
-                                    &self.topic, *partition, Offset::Offset(*offset)).unwrap();
+                                    &self.topic, *partition, Offset::Offset(*next_offset)).unwrap();
                             }
+                            debug!("checkpointing kafka offsets for {}-{}: {:?}",
+                                self.topic, ctx.task_info.task_index, offsets);
 
+                            // The committed group offset is only used for progress tracking (the
+                            // position that matters is the one in state), so a failure here is
+                            // not fatal. The commit is asynchronous: its outcome is reported by
+                            // `Context::commit_callback`.
                             if let Err(e) = consumer.commit(&topic_partitions, CommitMode::Async) {
-                                // This is just used for progress tracking for metrics, so it's not a fatal error if it
-                                // fails. The actual offset is stored in state.
                                 warn!("Failed to commit offset to Kafka {:?}", e);
                             }
                             if self.start_checkpoint(c, ctx, collector).await {
@@ -292,6 +357,142 @@ impl KafkaSourceFunc {
             }
         }
     }
+}
+
+/// Where the start position of a partition came from. Logged at every start: a
+/// partition that restores from `Reset*` or `NewPartition` when a state was expected is
+/// the signal that something lost the position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartOrigin {
+    /// The position stored in the restored checkpoint.
+    State,
+    /// The consumer group's committed offset (the next offset to read).
+    GroupCommit,
+    /// A partition absent from a restored state and without commit, whose id is above
+    /// every id in the state: a partition added to the topic since the last checkpoint.
+    /// Read from its beginning so that nothing is dropped.
+    NewPartition,
+    /// A partition absent from a restored state and without commit, whose id is below the
+    /// highest id in the state. Partition ids are contiguous, so it cannot be new: its
+    /// position was lost. Read from its beginning (nothing dropped, records replayed) and
+    /// warned about.
+    LostPosition,
+    /// No state: `source.offset = 'earliest'`.
+    SourceOffsetEarliest,
+    /// No state: `source.offset = 'latest'`.
+    SourceOffsetLatest,
+    /// No state and no commit, `source.offset = 'group'`: `auto.offset.reset` resolved to
+    /// the beginning of the partition.
+    ResetEarliest,
+    /// No state and no commit, `source.offset = 'group'`: `auto.offset.reset` unset or
+    /// `latest` (the librdkafka default), resolved to the end of the partition.
+    ResetLatest,
+}
+
+impl StartOrigin {
+    fn label(&self) -> &'static str {
+        match self {
+            StartOrigin::State => "state",
+            StartOrigin::GroupCommit => "group_commit",
+            StartOrigin::NewPartition => "new_partition",
+            StartOrigin::LostPosition => "lost_position",
+            StartOrigin::SourceOffsetEarliest => "source_offset_earliest",
+            StartOrigin::SourceOffsetLatest => "source_offset_latest",
+            StartOrigin::ResetEarliest => "reset_earliest",
+            StartOrigin::ResetLatest => "reset_latest",
+        }
+    }
+}
+
+/// Partitions started, per topic and per origin of their start position. With a restored
+/// state, anything but `state` and `group_commit` means a position was missing: this is
+/// the signal before a replay, where a rewind alert only sees it after.
+static START_ORIGIN_COUNTER: std::sync::LazyLock<prometheus::IntCounterVec> =
+    std::sync::LazyLock::new(|| {
+        prometheus::register_int_counter_vec!(
+            "arroyo_kafka_source_start_origin_total",
+            "Kafka source partitions started, by origin of their start position",
+            &["topic", "origin"]
+        )
+        .expect("registering arroyo_kafka_source_start_origin_total")
+    });
+
+const START_OFFSET_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Resolves a concrete next offset for the partitions that are not in the restored state.
+///
+/// Runs on a blocking thread with a short-lived consumer of its own, so that the
+/// synchronous broker calls never block the async runtime, and makes at most one
+/// `committed_offsets` call for all the partitions plus one `fetch_watermarks` call per
+/// partition still unresolved. In the steady state this function is not called at all.
+///
+/// A committed offset written by an Arroyo version that committed the last offset read
+/// instead of the next one replays one record per partition. That is a duplicate, never a
+/// loss.
+async fn resolve_missing_start_offsets(
+    config: ClientConfig,
+    context: Context,
+    topic: String,
+    missing: Vec<i32>,
+    mode: SourceOffset,
+    // The highest partition id of the restored state, `None` when nothing was restored.
+    max_state_partition: Option<i32>,
+    auto_offset_reset: Option<String>,
+) -> anyhow::Result<HashMap<i32, (i64, StartOrigin)>> {
+    tokio::task::spawn_blocking(move || {
+        // Not exercised with OAUTHBEARER: a client that has never polled may not have a
+        // token yet when it issues these calls.
+        let consumer: BaseConsumer<Context> = config.create_with_context(context)?;
+        let mut resolved = HashMap::new();
+
+        let has_state = max_state_partition.is_some();
+        if matches!(mode, SourceOffset::Group) || has_state {
+            let mut tpl = TopicPartitionList::new();
+            for partition in &missing {
+                tpl.add_partition(&topic, *partition);
+            }
+            let committed = consumer.committed_offsets(tpl, START_OFFSET_TIMEOUT)?;
+            for element in committed.elements() {
+                if let Offset::Offset(o) = element.offset() {
+                    resolved.insert(element.partition(), (o, StartOrigin::GroupCommit));
+                }
+            }
+        }
+
+        for partition in missing {
+            if resolved.contains_key(&partition) {
+                continue;
+            }
+            let (low, high) = consumer.fetch_watermarks(&topic, partition, START_OFFSET_TIMEOUT)?;
+            let start = if has_state {
+                if max_state_partition.is_some_and(|max| partition < max) {
+                    (low, StartOrigin::LostPosition)
+                } else {
+                    (low, StartOrigin::NewPartition)
+                }
+            } else {
+                match mode {
+                    SourceOffset::Earliest => (low, StartOrigin::SourceOffsetEarliest),
+                    SourceOffset::Latest => (high, StartOrigin::SourceOffsetLatest),
+                    SourceOffset::Group => match auto_offset_reset.as_deref() {
+                        Some("earliest") | Some("smallest") | Some("beginning") => {
+                            (low, StartOrigin::ResetEarliest)
+                        }
+                        Some("error") => bail!(
+                            "partition {topic}-{partition} has no checkpointed position and no \
+                             offset committed for this consumer group, and \
+                             auto.offset.reset = error: commit a start position for the group \
+                             before starting the pipeline"
+                        ),
+                        _ => (high, StartOrigin::ResetLatest),
+                    },
+                }
+            };
+            resolved.insert(partition, start);
+        }
+        Ok(resolved)
+    })
+    .await?
 }
 
 #[async_trait]

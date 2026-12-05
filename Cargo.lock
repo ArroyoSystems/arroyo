@@ -766,6 +766,7 @@ dependencies = [
  "futures",
  "governor",
  "itertools 0.14.0",
+ "prometheus",
  "prost 0.14.4",
  "rand 0.9.5",
  "rdkafka",
