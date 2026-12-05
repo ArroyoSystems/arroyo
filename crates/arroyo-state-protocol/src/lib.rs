@@ -845,6 +845,185 @@ mod tests {
         assert_eq!(written_manifest, expected_manifest);
     }
 
+    async fn assert_restores_canonical_checkpoint_after_parent_gc(needs_commit: bool) {
+        let store = MemoryProtocolStore::default();
+        let paths = ProtocolPaths::new(PipelineId::new("P"), JobId::new("J"));
+        write_current_generation(&store, &paths, Generation(1)).await;
+
+        let cp1_ref = paths.checkpoint_manifest(Generation(1), Epoch(1));
+        let cp1 = checkpoint_for_generation(Generation(1), 1, None, false);
+        let gen1_manifest = generation_manifest_for_generation(Generation(1), None, None);
+        let pub1 = publish_checkpoint(
+            &store,
+            PublishCheckpointRequest {
+                generation_manifest: &gen1_manifest,
+                checkpoint_ref: &cp1_ref,
+                checkpoint: &cp1,
+                created_at: from_micros(100),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            pub1,
+            CheckpointPublication::Ready {
+                checkpoint_ref: cp1_ref.clone(),
+            }
+        );
+
+        let cp2_ref = paths.checkpoint_manifest(Generation(1), Epoch(2));
+        let cp2 = checkpoint_for_generation(Generation(1), 2, Some(cp1_ref.clone()), needs_commit);
+        let gen1_after_cp1 =
+            generation_manifest_for_generation(Generation(1), None, Some(cp1_ref.clone()));
+        let pub2 = publish_checkpoint(
+            &store,
+            PublishCheckpointRequest {
+                generation_manifest: &gen1_after_cp1,
+                checkpoint_ref: &cp2_ref,
+                checkpoint: &cp2,
+                created_at: from_micros(200),
+            },
+        )
+        .await
+        .unwrap();
+        let expected_recovery = match (needs_commit, pub2) {
+            (false, CheckpointPublication::Ready { checkpoint_ref }) => {
+                assert_eq!(checkpoint_ref, cp2_ref);
+                GenerationRecovery::Ready { checkpoint_ref }
+            }
+            (
+                true,
+                CheckpointPublication::CommitRequired {
+                    checkpoint_ref,
+                    commit_permit,
+                },
+            ) => {
+                assert_eq!(checkpoint_ref, cp2_ref);
+                GenerationRecovery::ReplayCommit {
+                    checkpoint_ref,
+                    commit_permit,
+                }
+            }
+            other => panic!("unexpected publication for needs_commit={needs_commit}: {other:?}"),
+        };
+
+        cleanup_leader_checkpoints(&store, &paths, cp2_ref.clone(), Epoch(2))
+            .await
+            .unwrap();
+        assert!(
+            read_protobuf::<_, CheckpointManifest>(&store, &cp1_ref)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        write_current_generation(&store, &paths, Generation(2)).await;
+        let initialization = initialize_generation(
+            &store,
+            InitializeGenerationRequest {
+                pipeline_id: PipelineId::new("P"),
+                job_id: JobId::new("J"),
+                generation: Generation(2),
+                updated_at: from_micros(456),
+            },
+            false,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            initialization,
+            GenerationInitialization::Initialized {
+                generation_manifest: GenerationManifest::new(
+                    PipelineId::new("P"),
+                    JobId::new("J"),
+                    Generation(2),
+                    Some(cp2_ref),
+                    456,
+                ),
+                recovery: expected_recovery,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn initialize_generation_restores_canonical_checkpoint_after_parent_gc() {
+        assert_restores_canonical_checkpoint_after_parent_gc(false).await;
+        assert_restores_canonical_checkpoint_after_parent_gc(true).await;
+    }
+
+    #[tokio::test]
+    async fn initialize_generation_recovers_orphaned_checkpoint_to_canonical_after_parent_gc() {
+        let store = MemoryProtocolStore::default();
+        let paths = ProtocolPaths::new(PipelineId::new("P"), JobId::new("J"));
+        write_current_generation(&store, &paths, Generation(3)).await;
+
+        let cp1_ref = paths.checkpoint_manifest(Generation(1), Epoch(1));
+        let cp1 = checkpoint_for_generation(Generation(1), 1, None, false);
+        write_canonical_checkpoint(&store, &paths, &cp1_ref, &cp1).await;
+
+        let canonical_cp2_ref = paths.checkpoint_manifest(Generation(2), Epoch(2));
+        let canonical_cp2 =
+            checkpoint_for_generation(Generation(2), 2, Some(cp1_ref.clone()), false);
+        write_canonical_checkpoint(&store, &paths, &canonical_cp2_ref, &canonical_cp2).await;
+
+        let orphaned_cp2_ref = paths.checkpoint_manifest(Generation(1), Epoch(2));
+        let orphaned_cp2 =
+            checkpoint_for_generation(Generation(1), 2, Some(cp1_ref.clone()), false);
+        put_protobuf(&store, &orphaned_cp2_ref, &orphaned_cp2)
+            .await
+            .unwrap();
+
+        let previous_manifest =
+            generation_manifest_for_generation(Generation(1), None, Some(orphaned_cp2_ref));
+        put_json(
+            &store,
+            &paths.generation_manifest(Generation(1)),
+            &previous_manifest,
+        )
+        .await
+        .unwrap();
+
+        cleanup_leader_checkpoints(&store, &paths, canonical_cp2_ref.clone(), Epoch(2))
+            .await
+            .unwrap();
+        assert!(
+            read_protobuf::<_, CheckpointManifest>(&store, &cp1_ref)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let initialization = initialize_generation(
+            &store,
+            InitializeGenerationRequest {
+                pipeline_id: PipelineId::new("P"),
+                job_id: JobId::new("J"),
+                generation: Generation(3),
+                updated_at: from_micros(789),
+            },
+            false,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            initialization,
+            GenerationInitialization::Initialized {
+                generation_manifest: GenerationManifest::new(
+                    PipelineId::new("P"),
+                    JobId::new("J"),
+                    Generation(3),
+                    Some(canonical_cp2_ref.clone()),
+                    789,
+                ),
+                recovery: GenerationRecovery::Ready {
+                    checkpoint_ref: canonical_cp2_ref,
+                }
+            }
+        );
+    }
+
     #[tokio::test]
     async fn initialize_generation_restores_previous_checkpoint_requiring_commit_replay() {
         let store = MemoryProtocolStore::default();
