@@ -553,7 +553,6 @@ impl JobContext<'_> {
 pub trait State: Sync + Send + 'static + Debug {
     fn name(&self) -> &'static str;
 
-    #[allow(unused)]
     fn is_terminal(&self) -> bool {
         false
     }
@@ -865,7 +864,8 @@ impl StateMachine {
             scheduler,
         };
 
-        this.start(status, shutdown_guard).await;
+        let (initial_state, status) = Self::state_from_status(status);
+        this.start(status, initial_state, shutdown_guard).await;
 
         this
     }
@@ -911,108 +911,115 @@ impl StateMachine {
         )
     }
 
-    async fn start(&mut self, mut status: JobStatus, shutdown_guard: ShutdownGuard) {
-        if !self.done() {
-            // we're already running, don't do anything
-            return;
-        }
-
+    fn state_from_status(mut status: JobStatus) -> (Box<dyn State>, JobStatus) {
         // TODO: This seems pretty error-prone and easy to miss adding when we add states
-        let initial_state: Option<Box<dyn State>> = match status.state.as_str() {
-            "Created" => Some(Box::new(Created {})),
-            "Stopped" => Some(Box::new(Stopped {})),
-            "Finished" => Some(Box::new(Finished {})),
-            "Failed" => Some(Box::new(Failed {})),
-            "Running" => Some(Box::new(LeaderRunning {
+        let state: Box<dyn State> = match status.state.as_str() {
+            "Created" => Box::new(Created {}),
+            "Stopped" => Box::new(Stopped {}),
+            "Finished" => Box::new(Finished {}),
+            "Failed" => Box::new(Failed {}),
+            "Running" => Box::new(LeaderRunning {
                 started: Instant::now(),
-            })),
+            }),
             "Compiling" | "Scheduling" | "Recovering" | "Rescaling" | "Restarting" => {
-                Some(Box::new(Compiling {}))
+                Box::new(Compiling {})
             }
             "Failing" => {
                 // If we crashed during Failing, the job was already failing.
                 // Transition directly to Failed which will clean up any remaining workers.
-                Some(Box::new(Failed {}))
+                Box::new(Failed {})
             }
             "Stopping" | "CheckpointStopping" => {
                 // TODO: do we need to handle a failure in CheckpointStopping specially?
                 if status.finish_time.is_none() {
                     status.finish_time = Some(OffsetDateTime::now_utc());
                 }
-                Some(Box::new(Stopped {}))
+                Box::new(Stopped {})
             }
             "Finishing" => {
                 if status.finish_time.is_none() {
                     status.finish_time = Some(OffsetDateTime::now_utc());
                 }
-                Some(Box::new(Finished {}))
+                Box::new(Finished {})
             }
             s => {
                 panic!("Unhandled state {s} in recovery");
             }
         };
 
-        if let Some(initial_state) = initial_state {
-            status.state = initial_state.name().to_string();
-            match status
-                .update_db(&self.db)
-                .await
-                .expect("Failed to update initial job status")
-            {
-                JobStatusUpdate::Updated => {}
-                JobStatusUpdate::Missing => {
-                    // The updater holds the jobs lock here, so retry cleanup in a separate task.
-                    let scheduler = self.scheduler.clone();
+        (state, status)
+    }
+
+    async fn start(
+        &mut self,
+        mut status: JobStatus,
+        initial_state: Box<dyn State>,
+        shutdown_guard: ShutdownGuard,
+    ) {
+        if !self.done() {
+            // we're already running, don't do anything
+            return;
+        }
+
+        status.state = initial_state.name().to_string();
+        match status
+            .update_db(&self.db)
+            .await
+            .expect("Failed to update initial job status")
+        {
+            JobStatusUpdate::Updated => {}
+            JobStatusUpdate::Missing => {
+                // The updater holds the jobs lock here, so retry cleanup in a separate task.
+                let scheduler = self.scheduler.clone();
+                shutdown_guard.into_spawn_task(async move {
+                    stop_workers_for_missing_job(scheduler.as_ref(), &status.id).await;
+                    Ok(())
+                });
+                return;
+            }
+        }
+        let (tx, rx) = channel(1024);
+        {
+            let config = self.config.clone();
+            let db = self.db.clone();
+            let scheduler = self.scheduler.clone();
+            let pipeline_id = config.read().unwrap().0.pipeline_id;
+            match Self::get_program(&db, &status.id, pipeline_id).await {
+                Ok(Some((program, pipeline_info))) => {
+                    let pipeline_info = Arc::new(pipeline_info);
+                    let pipeline_id = pipeline_info.pipeline_id.clone();
                     shutdown_guard.into_spawn_task(async move {
-                        stop_workers_for_missing_job(scheduler.as_ref(), &status.id).await;
+                        let id = { config.read().unwrap().0.id.clone() };
+                        info!(
+                            message = "starting state machine",
+                            job_id = %id,
+                            pipeline_id = *pipeline_id
+                        );
+                        run_to_completion(
+                            config,
+                            pipeline_info,
+                            program,
+                            status,
+                            initial_state,
+                            db,
+                            rx,
+                            scheduler,
+                        )
+                        .await;
+                        info!(
+                            message = "finished state machine",
+                            job_id = %id,
+                            pipeline_id = *pipeline_id
+                        );
                         Ok(())
                     });
-                    return;
                 }
-            }
-            let (tx, rx) = channel(1024);
-            {
-                let config = self.config.clone();
-                let db = self.db.clone();
-                let scheduler = self.scheduler.clone();
-                let pipeline_id = config.read().unwrap().0.pipeline_id;
-                match Self::get_program(&db, &status.id, pipeline_id).await {
-                    Ok(Some((program, pipeline_info))) => {
-                        let pipeline_info = Arc::new(pipeline_info);
-                        let pipeline_id = pipeline_info.pipeline_id.clone();
-                        shutdown_guard.into_spawn_task(async move {
-                            let id = { config.read().unwrap().0.id.clone() };
-                            info!(
-                                message = "starting state machine",
-                                job_id = %id,
-                                pipeline_id = *pipeline_id
-                            );
-                            run_to_completion(
-                                config,
-                                pipeline_info,
-                                program,
-                                status,
-                                initial_state,
-                                db,
-                                rx,
-                                scheduler,
-                            )
-                            .await;
-                            info!(
-                                message = "finished state machine",
-                                job_id = %id,
-                                pipeline_id = *pipeline_id
-                            );
-                            Ok(())
-                        });
-                    }
-                    Ok(None) => {
-                        // this is a bad/old pipeline, skip it
-                    }
-                    Err(e) => {
-                        // something went wrong, we'll retry on the next go around
-                        warn!(job_id = %status.id, "Failed to start job: {:?}", e);
-                    }
+                Ok(None) => {
+                    // this is a bad/old pipeline, skip it
+                }
+                Err(e) => {
+                    // something went wrong, we'll retry on the next go around
+                    warn!(job_id = %status.id, "Failed to start job: {:?}", e);
                 }
             }
 
@@ -1034,7 +1041,9 @@ impl StateMachine {
                 *c = (config, AppliedStatus::NotApplied);
             }
             if self.send(update).await.is_err() {
-                self.start(status, shutdown_guard.clone_temporary()).await;
+                let (state, status) = Self::state_from_status(status);
+                self.start(status, state, shutdown_guard.clone_temporary())
+                    .await;
             }
         } else {
             let applied = self.config.read().unwrap().1;
@@ -1063,21 +1072,25 @@ impl StateMachine {
         }
     }
 
-    // for states that should be running, check them and restart if needed
     async fn restart_if_needed(
         &mut self,
         applied: AppliedStatus,
         status: JobStatus,
         shutdown_guard: &ShutdownGuard,
     ) {
-        match (applied, status.state.as_str()) {
-            (_, "Running" | "Recovering" | "Rescaling" | "Restarting")
-            | (AppliedStatus::NotApplied, _)
-                // done() means there isn't a task running, but these states
-                // need to be advanced.
-                if self.done() => {
-                    self.start(status, shutdown_guard.clone_temporary()).await;
-                }
+        if !self.done() {
+            return;
+        }
+
+        let (state, status) = Self::state_from_status(status);
+
+        let resting = state.is_terminal() && state.name() == status.state;
+
+        match (applied, resting) {
+            (_, false) | (AppliedStatus::NotApplied, _) => {
+                self.start(status, state, shutdown_guard.clone_temporary())
+                    .await;
+            }
             _ => {}
         }
     }
