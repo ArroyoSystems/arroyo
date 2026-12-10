@@ -75,13 +75,7 @@ pub fn resolve_candidate(
         return Ok(ResolveDecision::FallbackToBase);
     };
 
-    if checkpoint_parent_checkpoint_ref(checkpoint)?.is_some()
-        && parent_status != ParentCheckpointStatus::ReadyCanonical
-    {
-        return Ok(ResolveDecision::Failed(
-            ResolveFailure::ParentNotReadyCanonical,
-        ));
-    }
+    let has_parent = checkpoint_parent_checkpoint_ref(checkpoint)?.is_some();
 
     let state = derive_checkpoint_state(
         candidate_ref,
@@ -102,11 +96,14 @@ pub fn resolve_candidate(
         CheckpointState::Orphaned { canonical_ref } => {
             ResolveDecision::StopOrphaned { canonical_ref }
         }
-        CheckpointState::Unclaimed if is_current_generation => ResolveDecision::ClaimUnclaimed {
-            checkpoint_ref: candidate_ref.clone(),
-        },
         CheckpointState::Unclaimed => {
-            if manifest.base_checkpoint_ref.as_ref() == Some(candidate_ref) {
+            if has_parent && parent_status != ParentCheckpointStatus::ReadyCanonical {
+                ResolveDecision::Failed(ResolveFailure::ParentNotReadyCanonical)
+            } else if is_current_generation {
+                ResolveDecision::ClaimUnclaimed {
+                    checkpoint_ref: candidate_ref.clone(),
+                }
+            } else if manifest.base_checkpoint_ref.as_ref() == Some(candidate_ref) {
                 ResolveDecision::Failed(ResolveFailure::UnclaimedBase)
             } else {
                 ResolveDecision::FallbackToBase
