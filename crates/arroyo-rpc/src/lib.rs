@@ -1107,19 +1107,35 @@ pub async fn connect_grpc(
     our_tls: &Option<TlsConfig>,
     tls: &Option<TlsConfig>,
     connect_timeout: Option<Duration>,
+    request_timeout: Option<Duration>,
 ) -> Result<Channel> {
-    Ok(
-        grpc_channel_builder(our_name, endpoint, our_tls, tls, connect_timeout)
-            .await?
-            .connect()
-            .await?,
-    )
+    let mut endpoint =
+        grpc_channel_builder(our_name, endpoint, our_tls, tls, connect_timeout).await?;
+    if let Some(request_timeout) = request_timeout {
+        endpoint = endpoint.timeout(request_timeout);
+    }
+
+    // tonic's connect_timeout only covers TCP; this also bounds the TLS handshake
+    let connect_timeout = connect_timeout.unwrap_or(Duration::from_secs(30));
+    Ok(tokio::time::timeout(connect_timeout, endpoint.connect())
+        .await
+        .map_err(|_| {
+            anyhow!("timed out after {connect_timeout:?} connecting to gRPC endpoint")
+        })??)
 }
 
 /// Connect a raw gRPC channel to the controller endpoint.
 pub async fn connect_controller(our_name: &str, our_tls: &Option<TlsConfig>) -> Result<Channel> {
     let endpoint = config().controller_endpoint();
-    connect_grpc(our_name, endpoint, our_tls, &config().controller.tls, None).await
+    connect_grpc(
+        our_name,
+        endpoint,
+        our_tls,
+        &config().controller.tls,
+        None,
+        None,
+    )
+    .await
 }
 
 /// Maximum message size accepted by this process's gRPC servers and clients.
@@ -1140,7 +1156,7 @@ pub async fn job_controller_client(
     our_tls: &Option<TlsConfig>,
     addr: String,
 ) -> Result<job_controller_grpc_client::JobControllerGrpcClient<Channel>> {
-    let channel = connect_grpc(our_name, addr, our_tls, &config().worker.tls, None).await?;
+    let channel = connect_grpc(our_name, addr, our_tls, &config().worker.tls, None, None).await?;
     Ok(
         job_controller_grpc_client::JobControllerGrpcClient::new(channel)
             .max_decoding_message_size(grpc_max_message_size()),
@@ -1161,6 +1177,7 @@ pub async fn job_status_client(
         our_tls,
         &config().worker.tls,
         connect_timeout,
+        None,
     )
     .await?;
     Ok(

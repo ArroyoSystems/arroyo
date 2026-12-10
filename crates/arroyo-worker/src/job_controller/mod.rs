@@ -4,13 +4,13 @@ use arroyo_rpc::checkpoints::{
     CheckpointMetadataStore, CreateCheckpointReq, FinishCheckpointReq, UpdateCheckpointReq,
 };
 use arroyo_rpc::config::config;
+use arroyo_rpc::connect_grpc;
 use arroyo_rpc::errors::{ErrorDomain, RetryHint};
 use arroyo_rpc::grpc::api::OperatorCheckpointDetail;
 use arroyo_rpc::grpc::rpc;
 use arroyo_rpc::grpc::rpc::{
     JobFailure, JobStatus, SubtaskCheckpointMetadata, TaskCheckpointEventType,
 };
-use arroyo_rpc::grpc_channel_builder;
 use arroyo_rpc::identity::{WorkerClient, worker_client};
 use arroyo_state::{BackingStore, StateBackend};
 use arroyo_types::WorkerId;
@@ -318,16 +318,14 @@ pub(crate) async fn connect_to_worker(id: WorkerId, addr: String) -> anyhow::Res
     );
 
     for i in 0..3 {
-        match grpc_channel_builder(
+        match connect_grpc(
             "controller",
             addr.clone(),
             &config().worker.tls,
             &config().worker.tls,
             None,
+            Some(Duration::from_secs(15)),
         )
-        .await?
-        .timeout(Duration::from_secs(15))
-        .connect()
         .await
         {
             Ok(channel) => return Ok(worker_client(channel, id)),
