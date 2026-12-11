@@ -600,6 +600,7 @@ impl NodeScheduler {
             &config().controller.tls,
             &config().node.tls,
             None,
+            None,
         )
         .await?;
         Ok(NodeGrpcClient::new(channel)

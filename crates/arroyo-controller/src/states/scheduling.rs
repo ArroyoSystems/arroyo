@@ -24,7 +24,7 @@ use crate::{
 use anyhow::{anyhow, bail};
 use arroyo_rpc::config::config;
 use arroyo_rpc::grpc::api;
-use arroyo_rpc::{LeaderContext, grpc_channel_builder};
+use arroyo_rpc::{LeaderContext, connect_grpc};
 use arroyo_state::{StorageProviderFor, get_storage_provider};
 use arroyo_state_protocol::store::read_protobuf;
 use arroyo_state_protocol::types::Generation;
@@ -139,17 +139,14 @@ async fn handle_worker_connect<'a>(
                 );
 
                 for i in 0..3 {
-                    match grpc_channel_builder(
+                    match connect_grpc(
                         "controller",
                         rpc_address.clone(),
                         &config().controller.tls,
                         &config().worker.tls,
-                        None,
+                        config().controller.connect_timeout.as_deref().copied(),
+                        Some(Duration::from_secs(90)),
                     )
-                    .await
-                    .unwrap()
-                    .timeout(Duration::from_secs(90))
-                    .connect()
                     .await
                     {
                         Ok(channel) => {
