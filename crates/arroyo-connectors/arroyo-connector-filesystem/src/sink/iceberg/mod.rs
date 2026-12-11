@@ -40,6 +40,98 @@ const CONFIG_MAPPINGS: [(&str, &str); 5] = [
     ("s3.session-token", "aws_session_token"),
 ];
 
+const REGION_KEYS: [&str; 2] = ["aws_region", "region"];
+const ENDPOINT_KEYS: [&str; 4] = [
+    "aws_endpoint",
+    "aws_endpoint_url",
+    "endpoint",
+    "endpoint_url",
+];
+const ACCESS_KEY_ID_KEYS: [&str; 2] = ["aws_access_key_id", "access_key_id"];
+const SECRET_ACCESS_KEY_KEYS: [&str; 2] = ["aws_secret_access_key", "secret_access_key"];
+const SESSION_TOKEN_KEYS: [&str; 4] = ["aws_session_token", "aws_token", "session_token", "token"];
+const VIRTUAL_HOSTED_STYLE_KEYS: [&str; 2] = [
+    "virtual_hosted_style_request",
+    "aws_virtual_hosted_style_request",
+];
+
+fn first_option<'a>(options: &'a HashMap<String, String>, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .find_map(|k| options.get(*k).map(String::as_str))
+}
+
+fn should_strip_catalog_session_token(storage_options: &HashMap<String, String>) -> bool {
+    let user_sets_access_key = first_option(storage_options, &ACCESS_KEY_ID_KEYS).is_some();
+    let user_sets_session_token = first_option(storage_options, &SESSION_TOKEN_KEYS).is_some();
+    user_sets_access_key && !user_sets_session_token
+}
+
+fn catalog_storage_props(storage_options: &HashMap<String, String>) -> HashMap<String, String> {
+    let mut props = HashMap::new();
+    for (iceberg_key, object_store_keys) in [
+        ("s3.region", REGION_KEYS.as_slice()),
+        ("s3.endpoint", ENDPOINT_KEYS.as_slice()),
+        ("s3.access-key-id", ACCESS_KEY_ID_KEYS.as_slice()),
+        ("s3.secret-access-key", SECRET_ACCESS_KEY_KEYS.as_slice()),
+        ("s3.session-token", SESSION_TOKEN_KEYS.as_slice()),
+    ] {
+        if let Some(v) = first_option(storage_options, object_store_keys) {
+            props.insert(iceberg_key.to_string(), v.to_string());
+        }
+    }
+    props
+}
+
+fn merge_storage_provider_config(
+    mut catalog_config: HashMap<String, String>,
+    mut storage_options: HashMap<String, String>,
+) -> HashMap<String, String> {
+    let mut our_config = HashMap::new();
+    for (from, to) in CONFIG_MAPPINGS {
+        if let Some(v) = catalog_config.remove(from) {
+            our_config.insert(to.to_string(), v);
+        }
+    }
+
+    if let Some(path_style) = catalog_config.remove("s3.path-style-access") {
+        let path_style = path_style.to_lowercase();
+        let enabled = matches!(path_style.as_str(), "true" | "t" | "1" | "on");
+        our_config.insert(
+            "virtual_hosted_style_request".to_string(),
+            (!enabled).to_string(),
+        );
+    }
+
+    if should_strip_catalog_session_token(&storage_options) {
+        // Do not pair user-supplied static credentials with a catalog-vended STS token.
+        our_config.remove("aws_session_token");
+    }
+
+    for keys in [
+        REGION_KEYS.as_slice(),
+        ENDPOINT_KEYS.as_slice(),
+        ACCESS_KEY_ID_KEYS.as_slice(),
+        SECRET_ACCESS_KEY_KEYS.as_slice(),
+        SESSION_TOKEN_KEYS.as_slice(),
+        VIRTUAL_HOSTED_STYLE_KEYS.as_slice(),
+    ] {
+        let canonical = keys[0];
+        let value = first_option(&storage_options, keys).map(str::to_string);
+        for key in keys {
+            storage_options.remove(*key);
+        }
+        if let Some(v) = value {
+            our_config.insert(canonical.to_string(), v);
+        }
+    }
+
+    storage_options.into_iter().for_each(|(k, v)| {
+        our_config.insert(k, v);
+    });
+
+    our_config
+}
+
 const ARROYO_COMMIT_ID: &str = "arroyo.commit-id";
 const ICEBERG_COMMIT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
@@ -220,11 +312,8 @@ impl IcebergTable {
                 );
             }
 
-            for (k, v) in &self.storage_options {
-                if let Some((mapped, _)) = CONFIG_MAPPINGS.iter().find(|(_, n)| n == k) {
-                    props.insert(mapped.to_string(), v.to_string());
-                }
-            }
+            props.extend(catalog_storage_props(&self.storage_options));
+            let strip_session_token = should_strip_catalog_session_token(&self.storage_options);
 
             let client = Client::builder()
                 .timeout(ICEBERG_COMMIT_TIMEOUT)
@@ -241,7 +330,7 @@ impl IcebergTable {
             self.catalog = Some(
                 RestCatalogBuilder::default()
                     .with_client(client)
-                    .with_storage_factory(Arc::new(ArroyoStorageFactory))
+                    .with_storage_factory(Arc::new(ArroyoStorageFactory::new(strip_session_token)))
                     .load("arroyo", props)
                     .await
                     .map_err(map_iceberg_error)?,
@@ -339,27 +428,8 @@ impl IcebergTable {
     ) -> Result<StorageProvider, DataflowError> {
         let storage_options = self.storage_options.clone();
         let table = self.load_or_create(task_info, schema).await?;
-        let mut config = table.file_io().config().props().clone();
-
-        let mut our_config = HashMap::new();
-        for (from, to) in CONFIG_MAPPINGS {
-            if let Some(v) = config.remove(from) {
-                our_config.insert(to.to_string(), v);
-            }
-        }
-
-        if let Some(path_style) = our_config.remove("s3.path-style-access") {
-            let path_style = path_style.to_lowercase();
-            let enabled = path_style == "true" || path_style == "t" || path_style == "1";
-            our_config.insert(
-                "virtual_hosted_style_request".to_string(),
-                (!enabled).to_string(),
-            );
-        }
-
-        storage_options.into_iter().for_each(|(k, v)| {
-            our_config.insert(k, v);
-        });
+        let config = table.file_io().config().props().clone();
+        let our_config = merge_storage_provider_config(config, storage_options);
 
         let mut location = table.metadata().location().to_string();
         if !location.ends_with('/') {
@@ -583,5 +653,373 @@ mod tests {
             }
             other => panic!("expected ConnectorError, got: {other:?}"),
         }
+    }
+
+    fn string_map(entries: &[(&str, &str)]) -> HashMap<String, String> {
+        entries
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn test_merge_storage_provider_config_reads_path_style_access() {
+        for truthy in ["true", "True", "t", "1", "on", "ON"] {
+            let merged = merge_storage_provider_config(
+                string_map(&[("s3.path-style-access", truthy)]),
+                HashMap::new(),
+            );
+            assert_eq!(
+                merged
+                    .get("virtual_hosted_style_request")
+                    .map(String::as_str),
+                Some("false"),
+                "expected virtual_hosted_style_request=false for s3.path-style-access={truthy}"
+            );
+        }
+
+        for falsy in ["false", "0"] {
+            let merged = merge_storage_provider_config(
+                string_map(&[("s3.path-style-access", falsy)]),
+                HashMap::new(),
+            );
+            assert_eq!(
+                merged
+                    .get("virtual_hosted_style_request")
+                    .map(String::as_str),
+                Some("true"),
+                "expected virtual_hosted_style_request=true for s3.path-style-access={falsy}"
+            );
+        }
+
+        let absent = merge_storage_provider_config(HashMap::new(), HashMap::new());
+        assert!(!absent.contains_key("virtual_hosted_style_request"));
+
+        // Explicit user override takes precedence over catalog s3.path-style-access
+        // and is normalized to canonical virtual_hosted_style_request.
+        let overridden = merge_storage_provider_config(
+            string_map(&[("s3.path-style-access", "true")]),
+            string_map(&[("aws_virtual_hosted_style_request", "true")]),
+        );
+        assert_eq!(
+            overridden
+                .get("virtual_hosted_style_request")
+                .map(String::as_str),
+            Some("true")
+        );
+        assert!(!overridden.contains_key("aws_virtual_hosted_style_request"));
+    }
+
+    #[test]
+    fn test_static_credentials_without_token_strips_catalog_session_token() {
+        let catalog_config = string_map(&[
+            ("s3.region", "us-east-1"),
+            ("s3.endpoint", "http://rustfs:9000"),
+            ("s3.access-key-id", "sts-key"),
+            ("s3.secret-access-key", "sts-secret"),
+            ("s3.session-token", "sts-token"),
+            ("s3.path-style-access", "true"),
+        ]);
+        let user_options = string_map(&[
+            ("aws_access_key_id", "static-key"),
+            ("aws_secret_access_key", "static-secret"),
+        ]);
+
+        let merged = merge_storage_provider_config(catalog_config.clone(), user_options.clone());
+        assert_eq!(
+            merged.get("aws_access_key_id").map(String::as_str),
+            Some("static-key")
+        );
+        assert_eq!(
+            merged.get("aws_secret_access_key").map(String::as_str),
+            Some("static-secret")
+        );
+        assert!(!merged.contains_key("aws_session_token"));
+        assert_eq!(
+            merged.get("aws_endpoint").map(String::as_str),
+            Some("http://rustfs:9000")
+        );
+        assert_eq!(
+            merged
+                .get("virtual_hosted_style_request")
+                .map(String::as_str),
+            Some("false")
+        );
+
+        assert!(should_strip_catalog_session_token(&user_options));
+        let catalog_props = catalog_storage_props(&user_options);
+        assert_eq!(
+            catalog_props.get("s3.access-key-id").map(String::as_str),
+            Some("static-key")
+        );
+        assert_eq!(
+            catalog_props
+                .get("s3.secret-access-key")
+                .map(String::as_str),
+            Some("static-secret")
+        );
+        assert!(!catalog_props.contains_key("s3.session-token"));
+
+        // Simulate RestCatalog merging table response config with user props.
+        let mut rest_merged = catalog_config;
+        rest_merged.extend(catalog_props);
+        let factory_props = ArroyoStorageFactory::new(true)
+            .resolve_props(&iceberg::io::StorageConfig::from_props(rest_merged));
+        assert_eq!(
+            factory_props.get("s3.access-key-id").map(String::as_str),
+            Some("static-key")
+        );
+        assert_eq!(
+            factory_props
+                .get("s3.secret-access-key")
+                .map(String::as_str),
+            Some("static-secret")
+        );
+        assert!(!factory_props.contains_key("s3.session-token"));
+        assert_eq!(
+            factory_props
+                .get("s3.path-style-access")
+                .map(String::as_str),
+            Some("true")
+        );
+
+        // Non-prefixed object_store credential aliases also strip the catalog token
+        // and normalize into canonical aws_* keys so R2/S3 backends recognize them.
+        let alias_options = string_map(&[
+            ("access_key_id", "alias-key"),
+            ("secret_access_key", "alias-secret"),
+        ]);
+        assert!(should_strip_catalog_session_token(&alias_options));
+        let alias_catalog_props = catalog_storage_props(&alias_options);
+        assert_eq!(
+            alias_catalog_props
+                .get("s3.access-key-id")
+                .map(String::as_str),
+            Some("alias-key")
+        );
+        assert_eq!(
+            alias_catalog_props
+                .get("s3.secret-access-key")
+                .map(String::as_str),
+            Some("alias-secret")
+        );
+        let alias_merged = merge_storage_provider_config(
+            string_map(&[
+                ("s3.access-key-id", "sts-key"),
+                ("s3.secret-access-key", "sts-secret"),
+                ("s3.session-token", "sts-token"),
+            ]),
+            alias_options,
+        );
+        assert_eq!(
+            alias_merged.get("aws_access_key_id").map(String::as_str),
+            Some("alias-key")
+        );
+        assert_eq!(
+            alias_merged
+                .get("aws_secret_access_key")
+                .map(String::as_str),
+            Some("alias-secret")
+        );
+        assert!(!alias_merged.contains_key("access_key_id"));
+        assert!(!alias_merged.contains_key("secret_access_key"));
+        assert!(!alias_merged.contains_key("aws_session_token"));
+    }
+
+    #[test]
+    fn test_static_credentials_with_user_token_preserves_user_token() {
+        let catalog_config = string_map(&[
+            ("s3.access-key-id", "sts-key"),
+            ("s3.secret-access-key", "sts-secret"),
+            ("s3.session-token", "sts-token"),
+        ]);
+        let user_options = string_map(&[
+            ("aws_access_key_id", "user-key"),
+            ("aws_secret_access_key", "user-secret"),
+            ("aws_session_token", "user-token"),
+        ]);
+
+        let merged = merge_storage_provider_config(catalog_config.clone(), user_options.clone());
+        assert_eq!(
+            merged.get("aws_access_key_id").map(String::as_str),
+            Some("user-key")
+        );
+        assert_eq!(
+            merged.get("aws_secret_access_key").map(String::as_str),
+            Some("user-secret")
+        );
+        assert_eq!(
+            merged.get("aws_session_token").map(String::as_str),
+            Some("user-token")
+        );
+
+        assert!(!should_strip_catalog_session_token(&user_options));
+        let catalog_props = catalog_storage_props(&user_options);
+        assert_eq!(
+            catalog_props.get("s3.session-token").map(String::as_str),
+            Some("user-token")
+        );
+        let mut rest_merged = catalog_config.clone();
+        rest_merged.extend(catalog_props);
+        let factory_props = ArroyoStorageFactory::new(false)
+            .resolve_props(&iceberg::io::StorageConfig::from_props(rest_merged));
+        assert_eq!(
+            factory_props.get("s3.session-token").map(String::as_str),
+            Some("user-token")
+        );
+
+        // User-supplied token alias overrides catalog aws_session_token under canonical key.
+        let alias_options = string_map(&[
+            ("aws_access_key_id", "user-key"),
+            ("aws_secret_access_key", "user-secret"),
+            ("session_token", "user-alias-token"),
+        ]);
+        assert!(!should_strip_catalog_session_token(&alias_options));
+        assert_eq!(
+            catalog_storage_props(&alias_options)
+                .get("s3.session-token")
+                .map(String::as_str),
+            Some("user-alias-token")
+        );
+        let alias_merged = merge_storage_provider_config(catalog_config, alias_options);
+        assert_eq!(
+            alias_merged.get("aws_session_token").map(String::as_str),
+            Some("user-alias-token")
+        );
+        assert!(!alias_merged.contains_key("session_token"));
+    }
+
+    #[test]
+    fn test_vended_credentials_only_preserves_catalog_session_token() {
+        let catalog_config = string_map(&[
+            ("s3.region", "us-east-1"),
+            ("s3.endpoint", "http://rustfs:9000"),
+            ("s3.access-key-id", "sts-key"),
+            ("s3.secret-access-key", "sts-secret"),
+            ("s3.session-token", "sts-token"),
+            ("s3.path-style-access", "true"),
+        ]);
+        let user_options = string_map(&[("aws_allow_http", "true")]);
+
+        let merged = merge_storage_provider_config(catalog_config.clone(), user_options.clone());
+        assert_eq!(
+            merged.get("aws_access_key_id").map(String::as_str),
+            Some("sts-key")
+        );
+        assert_eq!(
+            merged.get("aws_secret_access_key").map(String::as_str),
+            Some("sts-secret")
+        );
+        assert_eq!(
+            merged.get("aws_session_token").map(String::as_str),
+            Some("sts-token")
+        );
+        assert_eq!(
+            merged
+                .get("virtual_hosted_style_request")
+                .map(String::as_str),
+            Some("false")
+        );
+        assert_eq!(
+            merged.get("aws_allow_http").map(String::as_str),
+            Some("true")
+        );
+
+        assert!(!should_strip_catalog_session_token(&user_options));
+        assert!(catalog_storage_props(&user_options).is_empty());
+        let factory_props = ArroyoStorageFactory::new(false)
+            .resolve_props(&iceberg::io::StorageConfig::from_props(catalog_config));
+        assert_eq!(
+            factory_props.get("s3.session-token").map(String::as_str),
+            Some("sts-token")
+        );
+        assert_eq!(
+            factory_props
+                .get("s3.path-style-access")
+                .map(String::as_str),
+            Some("true")
+        );
+    }
+
+    #[test]
+    fn test_merge_storage_provider_config_normalizes_aliases_to_canonical_keys() {
+        let catalog_config = string_map(&[
+            ("s3.region", "catalog-region"),
+            ("s3.endpoint", "http://catalog-endpoint:9000"),
+            ("s3.access-key-id", "sts-key"),
+            ("s3.secret-access-key", "sts-secret"),
+            ("s3.session-token", "sts-token"),
+            ("s3.path-style-access", "true"),
+        ]);
+        let user_options = string_map(&[
+            ("region", "user-region"),
+            ("endpoint_url", "http://user-endpoint:9000"),
+            ("access_key_id", "user-key"),
+            ("secret_access_key", "user-secret"),
+            ("token", "user-token"),
+            ("aws_virtual_hosted_style_request", "true"),
+        ]);
+
+        let merged = merge_storage_provider_config(catalog_config.clone(), user_options);
+        assert_eq!(
+            merged.get("aws_region").map(String::as_str),
+            Some("user-region")
+        );
+        assert_eq!(
+            merged.get("aws_endpoint").map(String::as_str),
+            Some("http://user-endpoint:9000")
+        );
+        assert_eq!(
+            merged.get("aws_access_key_id").map(String::as_str),
+            Some("user-key")
+        );
+        assert_eq!(
+            merged.get("aws_secret_access_key").map(String::as_str),
+            Some("user-secret")
+        );
+        assert_eq!(
+            merged.get("aws_session_token").map(String::as_str),
+            Some("user-token")
+        );
+        assert_eq!(
+            merged
+                .get("virtual_hosted_style_request")
+                .map(String::as_str),
+            Some("true")
+        );
+        for alias in [
+            "region",
+            "endpoint_url",
+            "access_key_id",
+            "secret_access_key",
+            "token",
+            "aws_virtual_hosted_style_request",
+        ] {
+            assert!(
+                !merged.contains_key(alias),
+                "unexpected alias key remaining: {alias}"
+            );
+        }
+
+        // Also check other alias variants (`aws_endpoint_url`, `endpoint`, `aws_token`).
+        let merged_variants = merge_storage_provider_config(
+            catalog_config,
+            string_map(&[
+                ("aws_endpoint_url", "http://pref-endpoint:9000"),
+                ("endpoint", "http://fallback-endpoint:9000"),
+                ("aws_token", "pref-token"),
+            ]),
+        );
+        assert_eq!(
+            merged_variants.get("aws_endpoint").map(String::as_str),
+            Some("http://pref-endpoint:9000")
+        );
+        assert_eq!(
+            merged_variants.get("aws_session_token").map(String::as_str),
+            Some("pref-token")
+        );
+        assert!(!merged_variants.contains_key("aws_endpoint_url"));
+        assert!(!merged_variants.contains_key("endpoint"));
+        assert!(!merged_variants.contains_key("aws_token"));
     }
 }
