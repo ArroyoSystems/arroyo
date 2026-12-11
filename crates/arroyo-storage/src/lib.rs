@@ -821,9 +821,14 @@ impl StorageProvider {
     }
 
     pub async fn put_bytes(&self, path: &Path, bytes: Bytes) -> Result<(), StorageError> {
-        let bytes = PutPayload::from(bytes);
+        self.put_payload(path, bytes.into()).await
+    }
+
+    /// Writes a (possibly multi-chunk) payload to `path`. The chunks are sent as-is, without being
+    /// copied into a contiguous buffer, and retries reuse them.
+    pub async fn put_payload(&self, path: &Path, payload: PutPayload) -> Result<(), StorageError> {
         let path = self.qualify_path(path);
-        storage_retry!(self.object_store.put(&path, bytes.clone()).await)?;
+        storage_retry!(self.object_store.put(&path, payload.clone()).await)?;
 
         Ok(())
     }
@@ -970,15 +975,16 @@ impl StorageProvider {
         path: &Path,
         multipart_id: &MultipartId,
         part_number: usize,
-        bytes: Bytes,
+        payload: impl Into<PutPayload>,
     ) -> Result<PartId, StorageError> {
+        let payload = payload.into();
         let part_id = storage_retry!(
             self.get_multipart()
                 .put_part(
                     &self.qualify_path(path),
                     multipart_id,
                     part_number,
-                    bytes.clone().into()
+                    payload.clone()
                 )
                 .await
         )
@@ -989,7 +995,7 @@ impl StorageProvider {
             path = path.as_ref(),
             id = multipart_id.as_str(),
             part_number,
-            size = bytes.len()
+            size = payload.content_length()
         );
 
         Ok(part_id)

@@ -1,11 +1,12 @@
-use super::checkpoint::{self, FileToCommit, FilesCheckpointV2};
+use super::checkpoint::{self, FileData, FileToCommit, FilesCheckpoint, InProgressFile};
 use super::delta::{commit_files_to_delta, load_or_create_table};
 use super::iceberg::IcebergTable;
 use super::parquet::representitive_timestamp;
 use super::partitioning::{Partitioner, PartitionerMode};
+use super::rope::ByteRope;
 use super::uploads::{FsResponse, UploadFuture};
 use super::{
-    BatchBufferingWriter, CommitState, FinishedFile, FsEventLogger, RollingPolicy,
+    BatchBufferingWriter, CommitState, FileTail, FinishedFile, FsEventLogger, RollingPolicy,
     add_suffix_prefix,
 };
 use crate::TableFormat;
@@ -19,8 +20,11 @@ use arroyo_operator::operator::ArrowOperator;
 use arroyo_operator::partitioned::PartitionedBatch;
 use arroyo_rpc::errors::{DataflowError, DataflowResult, StateError};
 use arroyo_rpc::grpc::rpc::{GlobalKeyedTableConfig, TableConfig, TableEnum};
-use arroyo_rpc::{CheckpointEvent, connector_err, df::ArroyoSchemaRef, formats::Format};
-use arroyo_state::tables::global_keyed_map::GlobalKeyedView;
+use arroyo_rpc::{
+    CheckpointEvent, SerializableBytes, connector_err, df::ArroyoSchemaRef, formats::Format,
+};
+use arroyo_state::tables::MigratableState;
+use arroyo_state::tables::global_keyed_map::{BlobRef, GlobalKeyedView};
 use arroyo_storage::StorageProvider;
 use arroyo_types::{CheckpointBarrier, SignalMessage, TaskInfo, Watermark};
 use async_trait::async_trait;
@@ -44,6 +48,11 @@ use ulid::Ulid;
 use uuid::Uuid;
 
 const DEFAULT_TARGET_PART_SIZE: usize = 32 * 1024 * 1024;
+
+/// A subtask's recovery state stores the data for its in-progress files inline when there's no
+/// more than this much of it; more is stored in a blob, which avoids copying it but costs an extra
+/// object write per checkpoint.
+const MAX_INLINE_RECOVERY_BYTES: usize = 1024 * 1024;
 
 pub struct ActiveState<BBW: BatchBufferingWriter + 'static> {
     max_file_index: usize,
@@ -89,6 +98,79 @@ pub struct SinkContext {
     iceberg_schema: Option<iceberg::spec::SchemaRef>,
     task_info: Arc<TaskInfo>,
     commit_state: CommitState,
+}
+
+/// Reads the files' data from the recovery state, the inverse of [`store_file_data`]
+async fn load_file_data(
+    recovery_state: &GlobalKeyedView<usize, FilesCheckpoint>,
+    files: Vec<InProgressFile<FileData>>,
+) -> DataflowResult<Vec<InProgressFile<ByteRope>>> {
+    let blob_refs: Vec<_> = files
+        .iter()
+        .flat_map(|f| f.data.blob_refs())
+        .cloned()
+        .collect();
+    // one buffer per blob ref, in order
+    let mut blobs = recovery_state.read_blobs(&blob_refs).await?.into_iter();
+
+    let mut loaded = Vec::with_capacity(files.len());
+    for f in files {
+        let data = match &f.data {
+            FileData::Inline(bytes) => ByteRope::from(bytes.0.clone()),
+            FileData::Segments { .. } => f
+                .data
+                .blob_refs()
+                .map(|blob| {
+                    blobs.next().ok_or_else(|| {
+                        connector_err!(Internal, NoRetry, "no data read for blob {:?}", blob)
+                    })
+                })
+                .collect::<DataflowResult<_>>()?,
+        };
+        loaded.push(f.map_data(|_| data));
+    }
+    Ok(loaded)
+}
+
+/// Converts the files' data into the form stored in the recovery state: inline if there's little
+/// of it, otherwise as segments of the epoch's blob, which share the buffers rather than copying
+/// them.
+async fn store_file_data(
+    recovery_state: &mut GlobalKeyedView<usize, FilesCheckpoint>,
+    epoch: u32,
+    files: Vec<InProgressFile<FileTail>>,
+) -> DataflowResult<Vec<InProgressFile<FileData>>> {
+    let inline = files.iter().map(|f| f.data.len()).sum::<usize>() <= MAX_INLINE_RECOVERY_BYTES;
+
+    let mut stored = Vec::with_capacity(files.len());
+    for mut f in files {
+        let tail = mem::take(&mut f.data);
+        let data = if inline {
+            FileData::Inline(SerializableBytes(tail.into_rope().to_bytes()))
+        } else {
+            FileData::Segments {
+                stream: put_segment(recovery_state, epoch, tail.buffered)
+                    .await?
+                    .into_iter()
+                    .collect(),
+                trailer: put_segment(recovery_state, epoch, tail.trailer).await?,
+            }
+        };
+        stored.push(f.map_data(|_| data));
+    }
+    Ok(stored)
+}
+
+/// Appends `data` to the epoch's blob, unless it's empty
+async fn put_segment(
+    recovery_state: &mut GlobalKeyedView<usize, FilesCheckpoint>,
+    epoch: u32,
+    data: ByteRope,
+) -> DataflowResult<Option<BlobRef>> {
+    if data.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(recovery_state.put_blob(epoch, data).await?))
 }
 
 /// test utility to precisely cause failures
@@ -498,7 +580,11 @@ impl<BBW: BatchBufferingWriter + Send + 'static> ArrowOperator for FileSystemSin
     }
 
     fn tables(&self) -> HashMap<String, TableConfig> {
-        let mut tables = arroyo_state::global_table_config_with_version("r", "recovery data", 1);
+        let mut tables = arroyo_state::global_table_config_with_version(
+            "r",
+            "recovery data",
+            FilesCheckpoint::VERSION,
+        );
         tables.insert(
             "p".into(),
             TableConfig {
@@ -529,34 +615,37 @@ impl<BBW: BatchBufferingWriter + Send + 'static> ArrowOperator for FileSystemSin
         self.context =
             Some(SinkContext::new(&mut self.config, schema, ctx.task_info.clone()).await?);
 
-        let state: HashMap<usize, FilesCheckpointV2> =
-            ctx.table_manager.get_global_keyed_state("r").await?.take();
+        let recovery_state: &mut GlobalKeyedView<usize, FilesCheckpoint> = ctx
+            .table_manager
+            .get_global_keyed_state_migratable("r")
+            .await?;
+        let state = recovery_state.take();
 
         for s in state.values() {
             self.active.max_file_index = self.active.max_file_index.max(s.file_index);
         }
 
         if ctx.task_info.task_index == 0 {
-            for s in state.into_values() {
-                for f in s.open_files {
-                    debug!(path = f.path, buffered_size = f.data.0.len(),
-                        state = ?f.state, "recovering and finishing open file");
+            let files = state.into_values().flat_map(|s| s.open_files).collect();
 
-                    let mut open_file = OpenFile::from_checkpoint(
-                        f,
-                        self.context.as_ref().unwrap().storage_provider.clone(),
-                        &self.config,
-                        self.event_logger.clone(),
-                    )?;
-                    self.upload
-                        .pending_uploads
-                        .lock()
-                        .await
-                        .extend(open_file.close()?);
-                    self.active
-                        .open_files
-                        .insert(open_file.path.clone(), open_file);
-                }
+            for f in load_file_data(recovery_state, files).await? {
+                debug!(path = f.path, buffered_size = f.data.len(),
+                    state = ?f.state, "recovering and finishing open file");
+
+                let mut open_file = OpenFile::from_checkpoint(
+                    f,
+                    self.context.as_ref().unwrap().storage_provider.clone(),
+                    &self.config,
+                    self.event_logger.clone(),
+                )?;
+                self.upload
+                    .pending_uploads
+                    .lock()
+                    .await
+                    .extend(open_file.close()?);
+                self.active
+                    .open_files
+                    .insert(open_file.path.clone(), open_file);
             }
 
             let pre_commit_state: &mut GlobalKeyedView<String, FileToCommit> = ctx
@@ -761,18 +850,18 @@ impl<BBW: BatchBufferingWriter + Send + 'static> ArrowOperator for FileSystemSin
             files_to_commit.push(result?);
         }
 
-        let checkpoint = FilesCheckpointV2 {
-            open_files,
+        // Save recovery state
+        let recovery_state: &mut GlobalKeyedView<usize, FilesCheckpoint> = ctx
+            .table_manager
+            .get_global_keyed_state_migratable("r")
+            .await?;
+
+        let checkpoint = FilesCheckpoint {
+            open_files: store_file_data(recovery_state, barrier.epoch, open_files).await?,
             file_index: self.active.max_file_index,
             delta_version: self.delta_version(),
         };
 
-        // Save recovery state
-        let recovery_state: &mut GlobalKeyedView<usize, FilesCheckpointV2> = ctx
-            .table_manager
-            .get_global_keyed_state("r")
-            .await
-            .expect("should be able to get table");
         recovery_state
             .insert(ctx.task_info.task_index as usize, checkpoint)
             .await;
@@ -997,4 +1086,164 @@ async fn send_commit_ack(ctx: &mut OperatorContext, epoch: u32) {
         .expect("sent commit event");
 
     maybe_cause_failure("commit_after_ack");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sink::checkpoint::InProgressFileState;
+    use arroyo_state::tables::ErasedTable;
+    use arroyo_state::tables::global_keyed_map::GlobalKeyedTable;
+    use arroyo_state::{StateMessage, TableData};
+    use arroyo_types::get_test_task_info;
+    use bytes::Bytes;
+    use tokio::sync::mpsc;
+
+    async fn recovery_view(
+        dir: &std::path::Path,
+    ) -> (
+        GlobalKeyedView<usize, FilesCheckpoint>,
+        mpsc::Receiver<StateMessage>,
+        Arc<StorageProvider>,
+    ) {
+        let storage = Arc::new(
+            StorageProvider::for_url(&format!("file://{}/", dir.display()))
+                .await
+                .unwrap(),
+        );
+        let config = arroyo_state::global_table_config_with_version(
+            "r",
+            "recovery data",
+            FilesCheckpoint::VERSION,
+        )
+        .remove("r")
+        .unwrap();
+        let table = GlobalKeyedTable::from_config(
+            config,
+            Arc::new(get_test_task_info()),
+            storage.clone(),
+            None,
+        )
+        .unwrap();
+        let (tx, rx) = mpsc::channel(16);
+        let view = table.memory_view_migratable(tx).await.unwrap();
+        (view, rx, storage)
+    }
+
+    fn file(path: &str, buffered: &[Bytes], trailer: &'static [u8]) -> InProgressFile<FileTail> {
+        InProgressFile {
+            path: path.to_string(),
+            total_size: 0,
+            data: FileTail {
+                buffered: buffered.iter().cloned().collect(),
+                trailer: Bytes::from_static(trailer).into(),
+            },
+            metadata: None,
+            state: InProgressFileState::New,
+        }
+    }
+
+    fn expected_data(files: &[InProgressFile<FileTail>]) -> Vec<(String, Bytes)> {
+        files
+            .iter()
+            .map(|f| (f.path.clone(), f.data.clone().into_rope().to_bytes()))
+            .collect()
+    }
+
+    fn loaded_data(files: &[InProgressFile<ByteRope>]) -> Vec<(String, Bytes)> {
+        files
+            .iter()
+            .map(|f| (f.path.clone(), f.data.to_bytes()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn small_file_data_is_stored_inline() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut view, mut rx, _) = recovery_view(dir.path()).await;
+        let files = vec![
+            file(
+                "a",
+                &[Bytes::from_static(b"ab"), Bytes::from_static(b"c")],
+                b"footer",
+            ),
+            file("b", &[], b""),
+        ];
+        let expected = expected_data(&files);
+
+        let stored = store_file_data(&mut view, 1, files).await.unwrap();
+        assert!(stored.iter().all(|f| matches!(f.data, FileData::Inline(_))));
+        assert!(rx.try_recv().is_err(), "no blob should be written");
+
+        let loaded = load_file_data(&view, stored).await.unwrap();
+        assert_eq!(loaded_data(&loaded), expected);
+    }
+
+    #[tokio::test]
+    async fn large_file_data_is_stored_as_segments_without_copying() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut view, mut rx, storage) = recovery_view(dir.path()).await;
+        let big = Bytes::from(vec![7u8; MAX_INLINE_RECOVERY_BYTES]);
+        let files = vec![
+            file("a", &[Bytes::from_static(b"head"), big.clone()], b"footer"),
+            file("empty", &[], b""),
+            file("b", &[Bytes::from_static(b"tail")], b""),
+        ];
+        let expected = expected_data(&files);
+
+        let stored = store_file_data(&mut view, 1, files).await.unwrap();
+        let segments: Vec<_> = stored
+            .iter()
+            .map(|f| match &f.data {
+                FileData::Segments { stream, trailer } => (stream.clone(), trailer.clone()),
+                FileData::Inline(_) => panic!("expected segments for {}", f.path),
+            })
+            .collect();
+
+        // every range is in the epoch's one blob object, one after another
+        let a_len = MAX_INLINE_RECOVERY_BYTES as u64 + 4;
+        let (a_stream, a_trailer) = &segments[0];
+        let path = &a_stream[0].path;
+        let range = |r: &BlobRef| {
+            assert_eq!(&r.path, path);
+            (r.offset, r.len)
+        };
+        assert_eq!(a_stream.iter().map(range).collect::<Vec<_>>(), [(0, a_len)]);
+        assert_eq!(a_trailer.as_ref().map(range), Some((a_len, 6)));
+        assert_eq!(segments[1], (vec![], None));
+        let (b_stream, b_trailer) = &segments[2];
+        assert_eq!(
+            b_stream.iter().map(range).collect::<Vec<_>>(),
+            [(a_len + 6, 4)]
+        );
+        assert_eq!(*b_trailer, None);
+
+        // the chunks handed to the state backend are the writer's buffers, not copies
+        let mut chunks = vec![];
+        while let Ok(msg) = rx.try_recv() {
+            let StateMessage::TableData {
+                data: TableData::Blob { path, chunks: c },
+                ..
+            } = msg
+            else {
+                panic!("unexpected message {msg:?}");
+            };
+            assert_eq!(path, a_stream[0].path);
+            chunks.extend(c);
+        }
+        assert!(chunks.iter().any(|c| c.as_ptr() == big.as_ptr()));
+
+        // write the blob object as the checkpoint would, then restore from it
+        let object: ByteRope = chunks.into_iter().collect();
+        storage
+            .put_payload(
+                &object_store::path::Path::from(a_stream[0].path.as_str()),
+                object.into(),
+            )
+            .await
+            .unwrap();
+
+        let loaded = load_file_data(&view, stored).await.unwrap();
+        assert_eq!(loaded_data(&loaded), expected);
+    }
 }
