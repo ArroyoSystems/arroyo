@@ -84,7 +84,7 @@ fn catalog_storage_props(storage_options: &HashMap<String, String>) -> HashMap<S
 
 fn merge_storage_provider_config(
     mut catalog_config: HashMap<String, String>,
-    storage_options: HashMap<String, String>,
+    mut storage_options: HashMap<String, String>,
 ) -> HashMap<String, String> {
     let mut our_config = HashMap::new();
     for (from, to) in CONFIG_MAPPINGS {
@@ -95,36 +95,34 @@ fn merge_storage_provider_config(
 
     if let Some(path_style) = catalog_config.remove("s3.path-style-access") {
         let path_style = path_style.to_lowercase();
-        let enabled = path_style == "true" || path_style == "t" || path_style == "1";
+        let enabled = matches!(path_style.as_str(), "true" | "t" | "1" | "on");
         our_config.insert(
             "virtual_hosted_style_request".to_string(),
             (!enabled).to_string(),
         );
     }
 
-    let user_sets_access_key = first_option(&storage_options, &ACCESS_KEY_ID_KEYS).is_some();
-    let user_sets_secret_key = first_option(&storage_options, &SECRET_ACCESS_KEY_KEYS).is_some();
-    let user_sets_session_token = first_option(&storage_options, &SESSION_TOKEN_KEYS).is_some();
-
-    if first_option(&storage_options, &REGION_KEYS).is_some() {
-        our_config.remove("aws_region");
-    }
-    if first_option(&storage_options, &ENDPOINT_KEYS).is_some() {
-        our_config.remove("aws_endpoint");
-    }
-    if user_sets_access_key {
-        our_config.remove("aws_access_key_id");
-    }
-    if user_sets_secret_key {
-        our_config.remove("aws_secret_access_key");
-    }
-    if user_sets_access_key || user_sets_session_token {
-        // Do not pair user-supplied static credentials with a catalog-vended STS token,
-        // and avoid leaving a stale `aws_session_token` alongside a user token alias.
+    if should_strip_catalog_session_token(&storage_options) {
+        // Do not pair user-supplied static credentials with a catalog-vended STS token.
         our_config.remove("aws_session_token");
     }
-    if first_option(&storage_options, &VIRTUAL_HOSTED_STYLE_KEYS).is_some() {
-        our_config.remove("virtual_hosted_style_request");
+
+    for keys in [
+        REGION_KEYS.as_slice(),
+        ENDPOINT_KEYS.as_slice(),
+        ACCESS_KEY_ID_KEYS.as_slice(),
+        SECRET_ACCESS_KEY_KEYS.as_slice(),
+        SESSION_TOKEN_KEYS.as_slice(),
+        VIRTUAL_HOSTED_STYLE_KEYS.as_slice(),
+    ] {
+        let canonical = keys[0];
+        let value = first_option(&storage_options, keys).map(str::to_string);
+        for key in keys {
+            storage_options.remove(*key);
+        }
+        if let Some(v) = value {
+            our_config.insert(canonical.to_string(), v);
+        }
     }
 
     storage_options.into_iter().for_each(|(k, v)| {
@@ -666,7 +664,7 @@ mod tests {
 
     #[test]
     fn test_merge_storage_provider_config_reads_path_style_access() {
-        for truthy in ["true", "True", "t", "1"] {
+        for truthy in ["true", "True", "t", "1", "on", "ON"] {
             let merged = merge_storage_provider_config(
                 string_map(&[("s3.path-style-access", truthy)]),
                 HashMap::new(),
@@ -697,18 +695,19 @@ mod tests {
         let absent = merge_storage_provider_config(HashMap::new(), HashMap::new());
         assert!(!absent.contains_key("virtual_hosted_style_request"));
 
-        // Explicit user override takes precedence over catalog s3.path-style-access.
+        // Explicit user override takes precedence over catalog s3.path-style-access
+        // and is normalized to canonical virtual_hosted_style_request.
         let overridden = merge_storage_provider_config(
             string_map(&[("s3.path-style-access", "true")]),
             string_map(&[("aws_virtual_hosted_style_request", "true")]),
         );
-        assert!(!overridden.contains_key("virtual_hosted_style_request"));
         assert_eq!(
             overridden
-                .get("aws_virtual_hosted_style_request")
+                .get("virtual_hosted_style_request")
                 .map(String::as_str),
             Some("true")
         );
+        assert!(!overridden.contains_key("aws_virtual_hosted_style_request"));
     }
 
     #[test]
@@ -785,7 +784,7 @@ mod tests {
         );
 
         // Non-prefixed object_store credential aliases also strip the catalog token
-        // and remove canonical catalog credential keys to avoid duplicate aliases.
+        // and normalize into canonical aws_* keys so R2/S3 backends recognize them.
         let alias_options = string_map(&[
             ("access_key_id", "alias-key"),
             ("secret_access_key", "alias-secret"),
@@ -813,15 +812,17 @@ mod tests {
             alias_options,
         );
         assert_eq!(
-            alias_merged.get("access_key_id").map(String::as_str),
+            alias_merged.get("aws_access_key_id").map(String::as_str),
             Some("alias-key")
         );
         assert_eq!(
-            alias_merged.get("secret_access_key").map(String::as_str),
+            alias_merged
+                .get("aws_secret_access_key")
+                .map(String::as_str),
             Some("alias-secret")
         );
-        assert!(!alias_merged.contains_key("aws_access_key_id"));
-        assert!(!alias_merged.contains_key("aws_secret_access_key"));
+        assert!(!alias_merged.contains_key("access_key_id"));
+        assert!(!alias_merged.contains_key("secret_access_key"));
         assert!(!alias_merged.contains_key("aws_session_token"));
     }
 
@@ -867,7 +868,7 @@ mod tests {
             Some("user-token")
         );
 
-        // User-supplied token alias removes catalog aws_session_token and keeps the alias.
+        // User-supplied token alias overrides catalog aws_session_token under canonical key.
         let alias_options = string_map(&[
             ("aws_access_key_id", "user-key"),
             ("aws_secret_access_key", "user-secret"),
@@ -881,11 +882,11 @@ mod tests {
             Some("user-alias-token")
         );
         let alias_merged = merge_storage_provider_config(catalog_config, alias_options);
-        assert!(!alias_merged.contains_key("aws_session_token"));
         assert_eq!(
-            alias_merged.get("session_token").map(String::as_str),
+            alias_merged.get("aws_session_token").map(String::as_str),
             Some("user-alias-token")
         );
+        assert!(!alias_merged.contains_key("session_token"));
     }
 
     #[test]
@@ -938,5 +939,87 @@ mod tests {
                 .map(String::as_str),
             Some("true")
         );
+    }
+
+    #[test]
+    fn test_merge_storage_provider_config_normalizes_aliases_to_canonical_keys() {
+        let catalog_config = string_map(&[
+            ("s3.region", "catalog-region"),
+            ("s3.endpoint", "http://catalog-endpoint:9000"),
+            ("s3.access-key-id", "sts-key"),
+            ("s3.secret-access-key", "sts-secret"),
+            ("s3.session-token", "sts-token"),
+            ("s3.path-style-access", "true"),
+        ]);
+        let user_options = string_map(&[
+            ("region", "user-region"),
+            ("endpoint_url", "http://user-endpoint:9000"),
+            ("access_key_id", "user-key"),
+            ("secret_access_key", "user-secret"),
+            ("token", "user-token"),
+            ("aws_virtual_hosted_style_request", "true"),
+        ]);
+
+        let merged = merge_storage_provider_config(catalog_config.clone(), user_options);
+        assert_eq!(
+            merged.get("aws_region").map(String::as_str),
+            Some("user-region")
+        );
+        assert_eq!(
+            merged.get("aws_endpoint").map(String::as_str),
+            Some("http://user-endpoint:9000")
+        );
+        assert_eq!(
+            merged.get("aws_access_key_id").map(String::as_str),
+            Some("user-key")
+        );
+        assert_eq!(
+            merged.get("aws_secret_access_key").map(String::as_str),
+            Some("user-secret")
+        );
+        assert_eq!(
+            merged.get("aws_session_token").map(String::as_str),
+            Some("user-token")
+        );
+        assert_eq!(
+            merged
+                .get("virtual_hosted_style_request")
+                .map(String::as_str),
+            Some("true")
+        );
+        for alias in [
+            "region",
+            "endpoint_url",
+            "access_key_id",
+            "secret_access_key",
+            "token",
+            "aws_virtual_hosted_style_request",
+        ] {
+            assert!(
+                !merged.contains_key(alias),
+                "unexpected alias key remaining: {alias}"
+            );
+        }
+
+        // Also check other alias variants (`aws_endpoint_url`, `endpoint`, `aws_token`).
+        let merged_variants = merge_storage_provider_config(
+            catalog_config,
+            string_map(&[
+                ("aws_endpoint_url", "http://pref-endpoint:9000"),
+                ("endpoint", "http://fallback-endpoint:9000"),
+                ("aws_token", "pref-token"),
+            ]),
+        );
+        assert_eq!(
+            merged_variants.get("aws_endpoint").map(String::as_str),
+            Some("http://pref-endpoint:9000")
+        );
+        assert_eq!(
+            merged_variants.get("aws_session_token").map(String::as_str),
+            Some("pref-token")
+        );
+        assert!(!merged_variants.contains_key("aws_endpoint_url"));
+        assert!(!merged_variants.contains_key("endpoint"));
+        assert!(!merged_variants.contains_key("aws_token"));
     }
 }
