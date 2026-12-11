@@ -15,6 +15,7 @@ datafusion = { workspace = true }
 anyhow = { workspace = true }
 tracing = { workspace = true }
 bincode = {workspace = true}
+bytes = { workspace = true }
 tokio = { workspace = true, features = ["tracing"] }
 arrow = { workspace = true }
 arrow-ord = { workspace = true }
@@ -30,3 +31,6 @@ lazy_static = { workspace = true }
 object_store = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"

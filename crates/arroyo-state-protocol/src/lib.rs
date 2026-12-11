@@ -260,6 +260,13 @@ mod tests {
     }
 
     fn global_operator(files: Vec<CheckpointRef>) -> OperatorCheckpointMetadata {
+        global_operator_with_blobs(files, vec![])
+    }
+
+    fn global_operator_with_blobs(
+        files: Vec<CheckpointRef>,
+        blob_files: Vec<CheckpointRef>,
+    ) -> OperatorCheckpointMetadata {
         OperatorCheckpointMetadata {
             operator_metadata: Some(OperatorMetadata {
                 job_id: "J".to_string(),
@@ -278,6 +285,10 @@ mod tests {
                     data: GlobalKeyedTableTaskCheckpointMetadata {
                         files: files.into_iter().map(|file| file.to_string()).collect(),
                         commit_data_by_subtask: Default::default(),
+                        blob_files: blob_files
+                            .into_iter()
+                            .map(|file| file.to_string())
+                            .collect(),
                     }
                     .encode_to_vec(),
                 },
@@ -417,6 +428,60 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    #[tokio::test]
+    async fn cleanup_deletes_global_keyed_blob_files() {
+        let store = MemoryProtocolStore::default();
+        let paths = ProtocolPaths::new(PipelineId::new("P"), JobId::new("J"));
+        let blob_ref = |epoch: u64| {
+            checkpoint_ref(&format!(
+                "{}/operator-op/table-table-000.blob",
+                paths.checkpoint_dir(Generation(1), Epoch(epoch))
+            ))
+        };
+        let (file1, blob1) = (data_ref(&paths, 1), blob_ref(1));
+        let (file2, blob2) = (data_ref(&paths, 2), blob_ref(2));
+
+        for file in [&file1, &blob1, &file2, &blob2] {
+            store.put_bytes(file, b"data".to_vec()).await.unwrap();
+        }
+        write_gc_checkpoint(
+            &store,
+            &paths,
+            1,
+            None,
+            vec![global_operator_with_blobs(
+                vec![file1.clone()],
+                vec![blob1.clone()],
+            )],
+        )
+        .await;
+        write_gc_checkpoint(
+            &store,
+            &paths,
+            2,
+            Some(1),
+            vec![global_operator_with_blobs(
+                vec![file2.clone()],
+                vec![blob2.clone()],
+            )],
+        )
+        .await;
+
+        cleanup_leader_checkpoints(
+            &store,
+            &paths,
+            paths.checkpoint_manifest(Generation(1), Epoch(2)),
+            Epoch(2),
+        )
+        .await
+        .unwrap();
+
+        assert!(!exists(&store, &file1).await);
+        assert!(!exists(&store, &blob1).await);
+        assert!(exists(&store, &file2).await);
+        assert!(exists(&store, &blob2).await);
     }
 
     #[tokio::test]

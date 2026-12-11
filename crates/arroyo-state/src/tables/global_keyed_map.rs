@@ -8,8 +8,11 @@ use arroyo_rpc::grpc::rpc::{
 };
 use arroyo_storage::StorageProviderRef;
 use arroyo_types::{Data, Key, TaskInfo, to_micros};
-use bincode::config;
-
+use bincode::{Decode, Encode, config};
+use bytes::Bytes;
+use futures::{StreamExt, TryStreamExt, stream};
+use object_store::PutPayload;
+use object_store::path::Path;
 use once_cell::sync::Lazy;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::{
@@ -42,6 +45,18 @@ static GLOBAL_KEY_VALUE_SCHEMA: Lazy<Arc<Schema>> = Lazy::new(|| {
     ];
     Arc::new(Schema::new(fields))
 });
+
+/// Maximum number of blob objects fetched concurrently by [`GlobalKeyedView::read_blobs`]
+const MAX_CONCURRENT_BLOB_READS: usize = 16;
+
+/// A reference to a range of a blob object written by [`GlobalKeyedView::put_blob`]. It's small, so
+/// it can be stored in a table value in place of the (potentially large) data it refers to.
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+pub struct BlobRef {
+    pub path: String,
+    pub offset: u64,
+    pub len: u64,
+}
 
 #[derive(Debug, Clone)]
 pub struct GlobalKeyedTable {
@@ -115,12 +130,24 @@ impl GlobalKeyedTable {
                 }
             }
         }
-        Ok(GlobalKeyedView {
-            table_name: self.table_name.to_string(),
+        Ok(self.view(data, state_tx, version))
+    }
+
+    fn view<K: Key, V: Data>(
+        &self,
+        data: HashMap<K, V>,
+        state_tx: Sender<StateMessage>,
+        version: u32,
+    ) -> GlobalKeyedView<K, V> {
+        GlobalKeyedView {
+            table_name: self.table_name.clone(),
             data,
             state_tx,
             version,
-        })
+            task_info: self.task_info.clone(),
+            storage_provider: self.storage_provider.clone(),
+            blob_cursor: None,
+        }
     }
 
     pub async fn memory_view<K: Key, V: Data>(
@@ -194,12 +221,7 @@ impl GlobalKeyedTable {
             }
         }
 
-        Ok(GlobalKeyedView {
-            table_name: self.table_name.to_string(),
-            data,
-            state_tx,
-            version: V::VERSION,
-        })
+        Ok(self.view(data, state_tx, V::VERSION))
     }
 }
 
@@ -225,6 +247,7 @@ impl Table for GlobalKeyedTable {
             storage_provider: self.storage_provider.clone(),
             commit_data: None,
             latest_values: BTreeMap::new(),
+            blobs: BTreeMap::new(),
             state_version: self.state_version,
         })
     }
@@ -254,28 +277,23 @@ impl Table for GlobalKeyedTable {
         if subtask_metadata.is_empty() {
             // TODO: maybe this should fail? These tables should emit on every epoch, and there should always be at least one value.
             Ok(None)
-        } else if config.uses_two_phase_commit {
+        } else {
             let mut files = Vec::new();
+            let mut blob_files = Vec::new();
             let mut commit_data_by_subtask = HashMap::new();
             for (subtask_index, subtask_meta) in subtask_metadata {
-                if let Some(file) = subtask_meta.file {
-                    files.push(file);
-                }
-                if let Some(commit_data) = subtask_meta.commit_data {
+                files.extend(subtask_meta.file);
+                blob_files.extend(subtask_meta.blob_files);
+                if config.uses_two_phase_commit
+                    && let Some(commit_data) = subtask_meta.commit_data
+                {
                     commit_data_by_subtask.insert(subtask_index, commit_data);
                 }
             }
             Ok(Some(GlobalKeyedTableTaskCheckpointMetadata {
                 files,
                 commit_data_by_subtask,
-            }))
-        } else {
-            Ok(Some(GlobalKeyedTableTaskCheckpointMetadata {
-                files: subtask_metadata
-                    .into_values()
-                    .filter_map(|subtask_meta| subtask_meta.file)
-                    .collect(),
-                commit_data_by_subtask: HashMap::new(),
+                blob_files,
             }))
         }
     }
@@ -300,7 +318,11 @@ impl Table for GlobalKeyedTable {
         _config: Self::ConfigMessage,
         checkpoint: Self::TableCheckpointMessage,
     ) -> Result<std::collections::HashSet<String>, StateError> {
-        Ok(checkpoint.files.into_iter().collect())
+        Ok(checkpoint
+            .files
+            .into_iter()
+            .chain(checkpoint.blob_files)
+            .collect())
     }
 
     fn committing_data(
@@ -339,6 +361,8 @@ pub struct GlobalKeyedCheckpointer {
     task_info: Arc<TaskInfo>,
     storage_provider: StorageProviderRef,
     latest_values: BTreeMap<Vec<u8>, Vec<u8>>,
+    /// blob path -> chunks to write to it, in order
+    blobs: BTreeMap<String, Vec<Bytes>>,
     commit_data: Option<Vec<u8>>,
     state_version: u32,
 }
@@ -368,6 +392,9 @@ impl TableEpochCheckpointer for GlobalKeyedCheckpointer {
             }
             TableData::KeyedData { key, value } => {
                 self.latest_values.insert(key, value);
+            }
+            TableData::Blob { path, chunks } => {
+                self.blobs.entry(path).or_default().extend(chunks);
             }
         }
         Ok(())
@@ -408,7 +435,7 @@ impl TableEpochCheckpointer for GlobalKeyedCheckpointer {
         writer.flush()?;
 
         let parquet_bytes = writer.into_inner().unwrap();
-        let bytes = parquet_bytes.len() as u64;
+        let mut bytes = parquet_bytes.len();
         let path = table_checkpoint_path(
             &self.task_info,
             &self.task_info.operator_id,
@@ -417,17 +444,33 @@ impl TableEpochCheckpointer for GlobalKeyedCheckpointer {
             self.epoch,
             false,
         );
-        self.storage_provider
-            .put(path.as_str(), parquet_bytes)
-            .await?;
+
+        // the chunks are uploaded as-is, without being copied into a contiguous buffer
+        let blobs: Vec<_> = self
+            .blobs
+            .into_iter()
+            .map(|(path, chunks)| (path, PutPayload::from_iter(chunks)))
+            .collect();
+        bytes += blobs.iter().map(|(_, p)| p.content_length()).sum::<usize>();
+        let blob_files = blobs.iter().map(|(path, _)| path.clone()).collect();
+
+        let storage = &self.storage_provider;
+        futures::try_join!(
+            futures::future::try_join_all(blobs.into_iter().map(|(path, payload)| async move {
+                storage.put_payload(&Path::from(path), payload).await
+            })),
+            storage.put(path.as_str(), parquet_bytes),
+        )?;
+
         let _finish_time = to_micros(SystemTime::now());
         Ok(Some((
             GlobalKeyedTableSubtaskCheckpointMetadata {
                 subtask_index: self.task_info.task_index,
                 commit_data: self.commit_data,
                 file: Some(path),
+                blob_files,
             },
-            bytes as usize,
+            bytes,
         )))
     }
 
@@ -445,6 +488,10 @@ pub struct GlobalKeyedView<K: Key, V: Data> {
     data: HashMap<K, V>,
     state_tx: Sender<StateMessage>,
     version: u32,
+    task_info: Arc<TaskInfo>,
+    storage_provider: StorageProviderRef,
+    /// (epoch, bytes written so far) for the blob object of the latest epoch passed to `put_blob`
+    blob_cursor: Option<(u32, u64)>,
 }
 
 impl<K: Key, V: Data> GlobalKeyedView<K, V> {
@@ -481,5 +528,108 @@ impl<K: Key, V: Data> GlobalKeyedView<K, V> {
         let mut data = HashMap::new();
         mem::swap(&mut data, &mut self.data);
         data
+    }
+
+    /// Stores `chunks` out of band and returns a reference to them, to be kept in a value in place
+    /// of the data itself and resolved with [`Self::read_blobs`] on restore. This keeps large values
+    /// from being copied through bincode and parquet, and out of every subtask's memory on restore.
+    ///
+    /// All blobs a subtask puts in an epoch are appended to one object that is written, alongside
+    /// the subtask's table file, when the checkpoint for `epoch` completes; the chunks are held, not
+    /// copied, until then. `epoch` must be that of the checkpoint being taken. As with values, which
+    /// this table only keeps for the epoch they are inserted in, a blob belongs to the checkpoint
+    /// that wrote it and must be put again on each checkpoint that should contain it.
+    pub async fn put_blob(
+        &mut self,
+        epoch: u32,
+        chunks: impl IntoIterator<Item = Bytes>,
+    ) -> Result<BlobRef, StateError> {
+        let chunks: Vec<Bytes> = chunks.into_iter().filter(|c| !c.is_empty()).collect();
+        let len = chunks.iter().map(|c| c.len() as u64).sum();
+
+        let offset = match self.blob_cursor {
+            Some((e, offset)) if e == epoch => offset,
+            Some((e, _)) if e > epoch => {
+                return Err(StateError::Other {
+                    table: self.table_name.clone(),
+                    error: format!("put_blob called for epoch {epoch} after epoch {e}"),
+                });
+            }
+            _ => 0,
+        };
+
+        let path = self.task_info.checkpoint_file_path_layout.table_blob_path(
+            &self.task_info.job_id,
+            &self.task_info.operator_id,
+            &self.table_name,
+            self.task_info.task_index as usize,
+            epoch,
+        );
+
+        if len > 0 {
+            self.state_tx
+                .send(StateMessage::TableData {
+                    table: self.table_name.clone(),
+                    data: TableData::Blob {
+                        path: path.clone(),
+                        chunks,
+                    },
+                })
+                .await
+                .map_err(|_| StateError::Other {
+                    table: self.table_name.clone(),
+                    error: "state channel closed".to_string(),
+                })?;
+            self.blob_cursor = Some((epoch, offset + len));
+        }
+
+        Ok(BlobRef { path, offset, len })
+    }
+
+    /// Reads the data referenced by `refs`, returning one buffer per ref, in the same order. Each
+    /// blob object is fetched once, however many refs point into it, and the returned buffers are
+    /// slices of it.
+    pub async fn read_blobs(&self, refs: &[BlobRef]) -> Result<Vec<Bytes>, StateError> {
+        let mut paths: Vec<String> = refs
+            .iter()
+            .filter(|r| r.len > 0)
+            .map(|r| r.path.clone())
+            .collect();
+        paths.sort_unstable();
+        paths.dedup();
+
+        let objects: HashMap<String, Bytes> = stream::iter(paths)
+            .map(|path| {
+                let storage = self.storage_provider.clone();
+                async move {
+                    let object = storage.get(path.as_str()).await?;
+                    Ok::<_, StateError>((path, object))
+                }
+            })
+            .buffer_unordered(MAX_CONCURRENT_BLOB_READS)
+            .try_collect()
+            .await?;
+
+        refs.iter()
+            .map(|r| {
+                if r.len == 0 {
+                    return Ok(Bytes::new());
+                }
+                let object = &objects[r.path.as_str()];
+                let range = usize::try_from(r.offset)
+                    .ok()
+                    .zip(usize::try_from(r.len).ok())
+                    .and_then(|(offset, len)| Some(offset..offset.checked_add(len)?))
+                    .filter(|range| range.end <= object.len())
+                    .ok_or_else(|| StateError::Other {
+                        table: self.table_name.clone(),
+                        error: format!(
+                            "blob reference {r:?} is out of bounds for an object of {} bytes",
+                            object.len()
+                        ),
+                    })?;
+                Ok(object.slice(range))
+            })
+            .collect()
     }
 }

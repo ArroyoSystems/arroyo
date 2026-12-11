@@ -231,8 +231,8 @@ fn table_checkpoint_data_files(
                     source: e,
                 })?;
 
-            for file in metadata.files {
-                files.push(CheckpointRef::new(file.clone())?);
+            for file in metadata.files.into_iter().chain(metadata.blob_files) {
+                files.push(CheckpointRef::new(file)?);
             }
         }
         TableEnum::ExpiringKeyedTimeTable => {
