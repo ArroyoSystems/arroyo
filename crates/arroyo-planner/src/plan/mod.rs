@@ -17,10 +17,7 @@ use self::window_fn::WindowFunctionRewriter;
 use crate::rewriters::TimeWindowNullCheckRemover;
 use crate::{
     ArroyoSchemaProvider, DFField, WindowBehavior,
-    extension::{
-        aggregate::{AGGREGATE_EXTENSION_NAME, AggregateExtension},
-        join::JOIN_NODE_NAME,
-    },
+    extension::aggregate::{AGGREGATE_EXTENSION_NAME, AggregateExtension},
     fields_with_qualifiers, find_window,
     rewriters::RowTimeRewriter,
     rewriters::SourceRewriter,
@@ -65,29 +62,30 @@ impl TreeNodeVisitor<'_> for WindowDetectingVisitor {
     type Node = LogicalPlan;
 
     fn f_down(&mut self, node: &Self::Node) -> Result<TreeNodeRecursion> {
-        let LogicalPlan::Extension(Extension { node }) = node else {
+        // handle Join in the pre-join, as each side needs to be checked separately.
+        let LogicalPlan::Join(join) = node else {
             return Ok(TreeNodeRecursion::Continue);
         };
 
-        // handle Join in the pre-join, as each side needs to be checked separately.
-        if node.name() == JOIN_NODE_NAME {
-            let input_windows: HashSet<_> = node
-                .inputs()
-                .iter()
-                .map(|input| Self::get_window(input))
-                .collect::<Result<HashSet<_>>>()?;
-            if input_windows.len() > 1 {
-                return Err(DataFusionError::Plan(
-                    "can't handle mixed windowing between left and right".to_string(),
-                ));
-            }
-            self.window = input_windows
-                .into_iter()
-                .next()
-                .expect("join has at least one input");
-            return Ok(TreeNodeRecursion::Jump);
+        let mut input_windows = HashSet::new();
+        let mut fields = HashSet::new();
+        for input in [&join.left, &join.right] {
+            let mut visitor = WindowDetectingVisitor::default();
+            input.visit_with_subqueries(&mut visitor)?;
+            input_windows.insert(visitor.window);
+            fields.extend(visitor.fields);
         }
-        Ok(TreeNodeRecursion::Continue)
+        if input_windows.len() > 1 {
+            return Err(DataFusionError::Plan(
+                "can't handle mixed windowing between left and right".to_string(),
+            ));
+        }
+        self.window = input_windows
+            .into_iter()
+            .next()
+            .expect("join has at least one input");
+        self.fields = fields;
+        Ok(TreeNodeRecursion::Jump)
     }
 
     fn f_up(&mut self, node: &Self::Node) -> Result<TreeNodeRecursion> {
