@@ -1,4 +1,4 @@
-use super::checkpoint::{self, FileData, FileToCommit, FilesCheckpoint, InProgressFile};
+use super::checkpoint::{self, FileData, FileToCommit, FilesCheckpointV3, InProgressFile};
 use super::delta::{commit_files_to_delta, load_or_create_table};
 use super::iceberg::IcebergTable;
 use super::parquet::representitive_timestamp;
@@ -102,7 +102,7 @@ pub struct SinkContext {
 
 /// Reads the files' data from the recovery state, the inverse of [`store_file_data`]
 async fn load_file_data(
-    recovery_state: &GlobalKeyedView<usize, FilesCheckpoint>,
+    recovery_state: &GlobalKeyedView<usize, FilesCheckpointV3>,
     files: Vec<InProgressFile<FileData>>,
 ) -> DataflowResult<Vec<InProgressFile<ByteRope>>> {
     let blob_refs: Vec<_> = files
@@ -136,7 +136,7 @@ async fn load_file_data(
 /// of it, otherwise as segments of the epoch's blob, which share the buffers rather than copying
 /// them.
 async fn store_file_data(
-    recovery_state: &mut GlobalKeyedView<usize, FilesCheckpoint>,
+    recovery_state: &mut GlobalKeyedView<usize, FilesCheckpointV3>,
     epoch: u32,
     files: Vec<InProgressFile<FileTail>>,
 ) -> DataflowResult<Vec<InProgressFile<FileData>>> {
@@ -163,7 +163,7 @@ async fn store_file_data(
 
 /// Appends `data` to the epoch's blob, unless it's empty
 async fn put_segment(
-    recovery_state: &mut GlobalKeyedView<usize, FilesCheckpoint>,
+    recovery_state: &mut GlobalKeyedView<usize, FilesCheckpointV3>,
     epoch: u32,
     data: ByteRope,
 ) -> DataflowResult<Option<BlobRef>> {
@@ -583,7 +583,7 @@ impl<BBW: BatchBufferingWriter + Send + 'static> ArrowOperator for FileSystemSin
         let mut tables = arroyo_state::global_table_config_with_version(
             "r",
             "recovery data",
-            FilesCheckpoint::VERSION,
+            FilesCheckpointV3::VERSION,
         );
         tables.insert(
             "p".into(),
@@ -615,7 +615,7 @@ impl<BBW: BatchBufferingWriter + Send + 'static> ArrowOperator for FileSystemSin
         self.context =
             Some(SinkContext::new(&mut self.config, schema, ctx.task_info.clone()).await?);
 
-        let recovery_state: &mut GlobalKeyedView<usize, FilesCheckpoint> = ctx
+        let recovery_state: &mut GlobalKeyedView<usize, FilesCheckpointV3> = ctx
             .table_manager
             .get_global_keyed_state_migratable("r")
             .await?;
@@ -851,12 +851,12 @@ impl<BBW: BatchBufferingWriter + Send + 'static> ArrowOperator for FileSystemSin
         }
 
         // Save recovery state
-        let recovery_state: &mut GlobalKeyedView<usize, FilesCheckpoint> = ctx
+        let recovery_state: &mut GlobalKeyedView<usize, FilesCheckpointV3> = ctx
             .table_manager
             .get_global_keyed_state_migratable("r")
             .await?;
 
-        let checkpoint = FilesCheckpoint {
+        let checkpoint = FilesCheckpointV3 {
             open_files: store_file_data(recovery_state, barrier.epoch, open_files).await?,
             file_index: self.active.max_file_index,
             delta_version: self.delta_version(),
@@ -1102,7 +1102,7 @@ mod tests {
     async fn recovery_view(
         dir: &std::path::Path,
     ) -> (
-        GlobalKeyedView<usize, FilesCheckpoint>,
+        GlobalKeyedView<usize, FilesCheckpointV3>,
         mpsc::Receiver<StateMessage>,
         Arc<StorageProvider>,
     ) {
@@ -1114,7 +1114,7 @@ mod tests {
         let config = arroyo_state::global_table_config_with_version(
             "r",
             "recovery data",
-            FilesCheckpoint::VERSION,
+            FilesCheckpointV3::VERSION,
         )
         .remove("r")
         .unwrap();

@@ -8,13 +8,13 @@ use std::fmt::Debug;
 
 /// A subtask's recovery state, stored in the "r" table (state version 2).
 #[derive(Debug, Clone, Encode, Decode, PartialEq, Eq)]
-pub struct FilesCheckpoint {
+pub struct FilesCheckpointV3 {
     pub open_files: Vec<InProgressFile<FileData>>,
     pub file_index: usize,
     pub delta_version: i64,
 }
 
-/// The previous version of [`FilesCheckpoint`] (state version 1), which always stored file data
+/// The previous version of [`FilesCheckpointV3`] (state version 1), which always stored file data
 /// inline.
 #[derive(Debug, Clone, Encode, Decode, PartialEq, Eq)]
 pub struct FilesCheckpointV2 {
@@ -23,7 +23,7 @@ pub struct FilesCheckpointV2 {
     pub delta_version: i64,
 }
 
-impl MigratableState for FilesCheckpoint {
+impl MigratableState for FilesCheckpointV3 {
     const VERSION: u32 = 2;
     type PreviousVersion = FilesCheckpointV2;
 
@@ -182,8 +182,8 @@ mod tests {
         assert_eq!(read, encoded.len());
 
         assert_eq!(
-            FilesCheckpoint::migrate(decoded).unwrap(),
-            FilesCheckpoint {
+            FilesCheckpointV3::migrate(decoded).unwrap(),
+            FilesCheckpointV3 {
                 open_files: vec![
                     InProgressFile {
                         path: "a".to_string(),
