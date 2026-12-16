@@ -8,21 +8,41 @@ use iceberg::io::{
 };
 use iceberg_storage_opendal::{OpenDalResolvingStorageFactory, OpenDalStorageFactory};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::sync::Arc;
 
-#[derive(Debug, Serialize, Deserialize)]
-pub(super) struct ArroyoStorageFactory;
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub(super) struct ArroyoStorageFactory {
+    #[serde(default)]
+    strip_session_token: bool,
+}
 
-#[typetag::serde(name = "arroyo-iceberg")]
-impl StorageFactory for ArroyoStorageFactory {
-    fn build(&self, config: &StorageConfig) -> Result<Arc<dyn Storage>> {
+impl ArroyoStorageFactory {
+    pub(super) fn new(strip_session_token: bool) -> Self {
+        Self {
+            strip_session_token,
+        }
+    }
+
+    pub(super) fn resolve_props(&self, config: &StorageConfig) -> HashMap<String, String> {
         let mut props = config.props().clone();
         // Set the fallback only after the catalog and user properties have been
         // merged. Supplying it as a user property would override catalog config.
         props
             .entry("s3.path-style-access".into())
             .or_insert_with(|| "true".into());
-        let config = StorageConfig::from_props(props);
+        if self.strip_session_token {
+            // Do not pair user-supplied static credentials with a catalog-vended STS token.
+            props.remove("s3.session-token");
+        }
+        props
+    }
+}
+
+#[typetag::serde(name = "arroyo-iceberg")]
+impl StorageFactory for ArroyoStorageFactory {
+    fn build(&self, config: &StorageConfig) -> Result<Arc<dyn Storage>> {
+        let config = StorageConfig::from_props(self.resolve_props(config));
         Ok(Arc::new(ArroyoStorage {
             local: OpenDalStorageFactory::Fs.build(&config)?,
             remote: OpenDalResolvingStorageFactory::new().build(&config)?,
