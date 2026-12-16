@@ -1,10 +1,10 @@
 use super::{classify_storage_error, map_storage_error};
+use crate::sink::rope::ByteRope;
 use crate::sink::{FsEventLogger, storage_error_message};
 use arroyo_rpc::errors::{DataflowError, DataflowResult, ErrorDomain, StorageError};
 use arroyo_rpc::{connector_err, log_event};
 use arroyo_storage::StorageProvider;
 use arroyo_types::PIPELINE_ID_ENV;
-use bytes::Bytes;
 use futures::future::try_join_all;
 use object_store::MultipartId;
 use object_store::path::Path;
@@ -70,17 +70,18 @@ pub fn create_part_upload_future(
     path: Arc<Path>,
     multipart_id: Arc<MultipartId>,
     part_index: usize,
-    data: Bytes,
+    data: ByteRope,
     logger: FsEventLogger,
 ) -> UploadFuture {
     Box::pin(async move {
         let started = Instant::now();
+        let len = data.len();
         let part_id = storage
-            .add_multipart(&path, &multipart_id, part_index, data.clone())
+            .add_multipart(&path, &multipart_id, part_index, data)
             .await
             .map_err(|e| handle_error(started, &logger, e))?;
 
-        logger.log_fs_event(data.len(), 0, started.elapsed(), 0, None, 0, 0, 0);
+        logger.log_fs_event(len, 0, started.elapsed(), 0, None, 0, 0, 0);
 
         Ok(FsResponse {
             path,
@@ -99,7 +100,7 @@ pub fn create_last_parts_upload_future(
     path: Arc<Path>,
     multipart_id: Arc<MultipartId>,
     first_part_index: usize,
-    data: Vec<Bytes>,
+    data: Vec<ByteRope>,
     existing_size: u64,
     logger: FsEventLogger,
 ) -> UploadFuture {
@@ -148,17 +149,18 @@ pub fn create_last_parts_upload_future(
 pub fn create_single_file_upload_future(
     storage: Arc<StorageProvider>,
     path: Arc<Path>,
-    data: Bytes,
+    data: ByteRope,
     logger: FsEventLogger,
 ) -> UploadFuture {
     Box::pin(async move {
         let started = Instant::now();
+        let len = data.len();
         storage
-            .put_bytes(&path, data.clone())
+            .put_payload(&path, data.into())
             .await
             .map_err(|e| handle_error(started, &logger, e))?;
 
-        logger.log_fs_event(data.len(), 1, started.elapsed(), 0, None, 0, 0, 0);
+        logger.log_fs_event(len, 1, started.elapsed(), 0, None, 0, 0, 0);
 
         Ok(FsResponse {
             path,

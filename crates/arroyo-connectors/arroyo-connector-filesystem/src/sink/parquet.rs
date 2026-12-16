@@ -1,10 +1,11 @@
 use super::{
-    BatchBufferingWriter, FsEventLogger, MultiPartWriterStats,
+    BatchBufferingWriter, FileTail, FsEventLogger, MultiPartWriterStats,
     local::{CurrentFileRecovery, FilePreCommit, LocalWriter},
 };
 use crate::config;
 use crate::sink::iceberg::metadata::IcebergFileMetadata;
 use crate::sink::iceberg::schema::{normalize_batch_to_schema, update_field_ids_to_iceberg};
+use crate::sink::rope::{ByteRope, ChunkedBuffer};
 use anyhow::Result;
 use arrow::array::{Array, RecordBatch, TimestampNanosecondArray};
 use arrow::datatypes::SchemaRef;
@@ -12,25 +13,21 @@ use arroyo_rpc::errors::DataflowResult;
 use arroyo_rpc::formats::{ParquetCompression, ParquetFormat};
 use arroyo_rpc::{connector_err, df::ArroyoSchemaRef, formats::Format};
 use arroyo_types::from_nanos;
-use bytes::{BufMut, Bytes, BytesMut};
 use parquet::{
     arrow::ArrowWriter,
     basic::{GzipLevel, ZstdLevel},
     file::properties::WriterProperties,
 };
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 use std::{
     fs::File,
     io::Write,
-    mem,
     sync::Arc,
     time::{Instant, SystemTime},
 };
 
 const DEFAULT_ROW_GROUP_BYTES: u64 = 1024 * 1024 * 128; // 128MB
-// Buffers grow on demand; this caps the up-front allocation from user-configured sizes
-const MAX_INITIAL_BUFFER_BYTES: usize = 1024 * 1024 * 8; // 8MB
 
 fn writer_properties_from_format(format: &ParquetFormat) -> (WriterProperties, usize) {
     let mut parquet_writer_options = WriterProperties::builder();
@@ -55,39 +52,23 @@ fn writer_properties_from_format(format: &ParquetFormat) -> (WriterProperties, u
     )
 }
 
-/// A buffer with interior mutability shared by the [`ArrowWriter`] and
-/// [`AsyncArrowWriter`]. From Arrow. This lets us write data from the buffer to S3.
-#[derive(Clone)]
+/// A buffer with interior mutability, shared by the [`ArrowWriter`] (which writes to it) and us
+/// (which take data out of it to upload).
+#[derive(Clone, Default)]
 pub(crate) struct SharedBuffer {
-    /// The inner buffer for reading and writing
-    ///
-    /// The lock is used to obtain shared internal mutability, so no worry about the
-    /// lock contention.
-    pub(crate) buffer: Arc<Mutex<bytes::buf::Writer<BytesMut>>>,
+    /// The lock is used to obtain shared internal mutability; it's never contended.
+    buffer: Arc<Mutex<ChunkedBuffer>>,
 }
 
 impl SharedBuffer {
-    pub fn new(capacity: usize) -> Self {
-        Self {
-            buffer: Arc::new(Mutex::new(
-                BytesMut::with_capacity(capacity.min(MAX_INITIAL_BUFFER_BYTES)).writer(),
-            )),
-        }
-    }
-
-    pub fn into_inner(self) -> BytesMut {
-        Arc::into_inner(self.buffer)
-            .unwrap()
-            .into_inner()
-            .unwrap()
-            .into_inner()
+    fn lock(&self) -> MutexGuard<'_, ChunkedBuffer> {
+        self.buffer.try_lock().unwrap()
     }
 }
 
 impl Write for SharedBuffer {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let mut buffer = self.buffer.try_lock().unwrap();
-        Write::write(&mut *buffer, buf)
+        self.lock().write(buf)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
@@ -119,7 +100,7 @@ impl BatchBufferingWriter for ParquetBatchBufferingWriter {
 
         let (writer_properties, row_group_size_bytes) = writer_properties_from_format(&parquet);
 
-        let buffer = SharedBuffer::new(row_group_size_bytes);
+        let buffer = SharedBuffer::default();
 
         let mut writer_schema = schema.schema_without_timestamp();
         if let Some(iceberg) = &iceberg_schema {
@@ -197,39 +178,36 @@ impl BatchBufferingWriter for ParquetBatchBufferingWriter {
     }
 
     fn buffered_bytes(&self) -> usize {
-        self.buffer.buffer.lock().unwrap().get_ref().len()
+        self.buffer.lock().len()
     }
 
-    fn split_to(&mut self, pos: usize) -> Bytes {
-        let mut buf = self.buffer.buffer.lock().unwrap();
-        buf.get_mut().split_to(pos).freeze()
+    fn split_to(&mut self, pos: usize) -> ByteRope {
+        self.buffer.lock().split_to(pos)
     }
 
-    fn get_trailing_bytes_for_checkpoint(&mut self) -> (Vec<u8>, Option<IcebergFileMetadata>) {
-        let writer: &mut ArrowWriter<SharedBuffer> = self.writer.as_mut().unwrap();
-        writer.flush().unwrap();
-
-        let (trailing_bytes, metadata) = self
+    fn get_trailing_bytes_for_checkpoint(&mut self) -> (FileTail, Option<IcebergFileMetadata>) {
+        // flushes the in-progress row group into our buffer, then writes the footer to `footer`
+        let (footer, metadata) = self
             .writer
             .as_mut()
             .unwrap()
-            .get_trailing_bytes(SharedBuffer::new(0))
+            .get_trailing_bytes(SharedBuffer::default())
             .unwrap();
 
-        // TODO: this copy can likely be avoided, as the section we are copying is immutable
-        // copy out the current bytes in the shared buffer, plus the trailing bytes
-        let mut copied_bytes = self.buffer.buffer.lock().unwrap().get_ref().to_vec();
-        copied_bytes.extend_from_slice(&trailing_bytes.into_inner());
+        let tail = FileTail {
+            buffered: self.buffer.lock().snapshot(),
+            trailer: footer.lock().take(),
+        };
 
         let metadata = self
             .iceberg_schema
             .as_ref()
             .map(|s| IcebergFileMetadata::from_parquet(metadata, s));
 
-        (copied_bytes, metadata)
+        (tail, metadata)
     }
 
-    fn close(&mut self) -> (Bytes, Option<IcebergFileMetadata>) {
+    fn close(&mut self) -> (ByteRope, Option<IcebergFileMetadata>) {
         let writer = self.writer.take().unwrap();
 
         let metadata = writer.close().unwrap();
@@ -238,10 +216,7 @@ impl BatchBufferingWriter for ParquetBatchBufferingWriter {
             .as_ref()
             .map(|s| IcebergFileMetadata::from_parquet(metadata, s));
 
-        let mut buffer = SharedBuffer::new(self.row_group_size_bytes);
-        mem::swap(&mut buffer, &mut self.buffer);
-
-        (buffer.into_inner().freeze(), metadata)
+        (self.buffer.lock().take(), metadata)
     }
 }
 
@@ -268,7 +243,7 @@ impl LocalWriter for ParquetLocalWriter {
             panic!("ParquetLocalWriter configured with non-parquet format {format:?}");
         };
 
-        let shared_buffer = SharedBuffer::new(0);
+        let shared_buffer = SharedBuffer::default();
         let (writer_properties, row_group_size_bytes) = writer_properties_from_format(&parquet);
         let writer = ArrowWriter::try_new(
             shared_buffer.clone(),
@@ -323,14 +298,14 @@ impl LocalWriter for ParquetLocalWriter {
     }
 
     fn sync(&mut self) -> anyhow::Result<usize> {
-        let mut buffer = self.shared_buffer.buffer.try_lock().unwrap();
-        self.file.write_all(buffer.get_ref())?;
+        for chunk in self.shared_buffer.lock().take() {
+            self.file.write_all(&chunk)?;
+        }
         self.file.sync_all()?;
         // get size of the file
         let metadata = self.file.metadata()?;
         let size = metadata.len() as usize;
         self.stats.as_mut().unwrap().bytes_written = size;
-        buffer.get_mut().clear();
         Ok(size)
     }
 
@@ -354,9 +329,9 @@ impl LocalWriter for ParquetLocalWriter {
             .writer
             .as_mut()
             .unwrap()
-            .get_trailing_bytes(SharedBuffer::new(0))?;
+            .get_trailing_bytes(SharedBuffer::default())?;
 
-        let trailing_bytes = buffer.buffer.try_lock().unwrap().get_ref().to_vec();
+        let trailing_bytes = buffer.lock().take().to_bytes().to_vec();
 
         Ok(Some(CurrentFileRecovery {
             tmp_file: self.tmp_path.clone(),
@@ -386,11 +361,104 @@ mod tests {
     use super::*;
     use crate::config::{IcebergPartitioning, IcebergPartitioningField, Transform};
     use crate::sink::iceberg::metadata::build_datafile_from_meta;
-    use arrow::array::StringArray;
-    use arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
+    use arrow::array::{Int64Array, StringArray};
+    use arrow::datatypes::{DataType, Field, Schema as ArrowSchema, TimeUnit};
+    use arroyo_rpc::TIMESTAMP_FIELD;
+    use arroyo_rpc::df::ArroyoSchema;
+    use bytes::Bytes;
     use iceberg::spec::{
         Datum, Literal, NestedField, PrimitiveType, Schema as IcebergSchema, Struct, Type,
     };
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+    fn rows_in(file: Bytes) -> Vec<i64> {
+        let reader = ParquetRecordBatchReaderBuilder::try_new(file)
+            .unwrap()
+            .build()
+            .unwrap();
+        reader
+            .flat_map(|batch| {
+                batch
+                    .unwrap()
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .values()
+                    .to_vec()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn checkpoint_bytes_complete_the_file_and_share_the_buffer() {
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new(
+                TIMESTAMP_FIELD,
+                DataType::Timestamp(TimeUnit::Nanosecond, None),
+                false,
+            ),
+            Field::new("id", DataType::Int64, false),
+        ]));
+        let batch = |ids: Vec<i64>| {
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(TimestampNanosecondArray::from(vec![0; ids.len()])),
+                    Arc::new(Int64Array::from(ids)),
+                ],
+            )
+            .unwrap()
+        };
+        let format = Format::Parquet(ParquetFormat::default());
+        let config = config::FileSystemSink {
+            path: String::new(),
+            storage_options: Default::default(),
+            rolling_policy: Default::default(),
+            file_naming: Default::default(),
+            partitioning: Default::default(),
+            multipart: Default::default(),
+            version: None,
+        };
+        let logger = FsEventLogger {
+            task_info: Some(Arc::new(arroyo_types::get_test_task_info())),
+            connection_id: Arc::new("test".to_string()),
+            output_format: "parquet",
+            table_format: "none",
+        };
+        let mut writer = ParquetBatchBufferingWriter::new(
+            &config,
+            format,
+            Arc::new(ArroyoSchema::new(schema.clone(), 0, None, None)),
+            None,
+            logger,
+        )
+        .unwrap();
+
+        writer.add_batch_data(&batch((0..1000).collect()));
+        let (checkpoint, _) = writer.get_trailing_bytes_for_checkpoint();
+        assert!(!checkpoint.trailer.is_empty(), "the footer is the trailer");
+        assert_eq!(
+            rows_in(checkpoint.clone().into_rope().to_bytes()),
+            (0..1000).collect::<Vec<_>>()
+        );
+
+        // the checkpoint's buffered data is exactly the buffer, which it shares, and which still
+        // holds the data
+        let buffered = writer.buffered_bytes();
+        assert_eq!(checkpoint.buffered.len(), buffered);
+        let uploaded = writer.split_to(buffered);
+        assert_eq!(
+            uploaded.chunks().next().unwrap().as_ptr(),
+            checkpoint.buffered.chunks().next().unwrap().as_ptr()
+        );
+
+        writer.add_batch_data(&batch((1000..1500).collect()));
+        let (rest, _) = writer.close();
+        let mut file = uploaded;
+        file.append(rest);
+        assert_eq!(rows_in(file.to_bytes()), (0..1500).collect::<Vec<_>>());
+    }
 
     #[test]
     fn long_string_statistics_are_exact() {

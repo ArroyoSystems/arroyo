@@ -3,7 +3,6 @@ use arroyo_rpc::errors::{DataflowError, DataflowResult, ErrorDomain, RetryHint, 
 use arroyo_rpc::{df::ArroyoSchemaRef, formats::Format, log_trace_event};
 use arroyo_types::*;
 use bincode::{Decode, Encode};
-use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use deltalake::DeltaTable;
 use std::{
@@ -20,6 +19,7 @@ mod open_file;
 pub mod operator;
 pub mod parquet;
 pub(crate) mod partitioning;
+pub(crate) mod rope;
 mod two_phase_committer;
 mod uploads;
 
@@ -27,6 +27,7 @@ use self::{json::JsonLocalWriter, local::LocalFileSystemWriter, parquet::Parquet
 
 use self::iceberg::metadata::IcebergFileMetadata;
 use crate::sink::iceberg::IcebergTable;
+use crate::sink::rope::ByteRope;
 use crate::{FilenameStrategy, config};
 
 const MAX_CONFLICT_RETRIES: u32 = 3;
@@ -259,23 +260,46 @@ pub trait BatchBufferingWriter: Send {
     /// in progress writes.
     ///
     /// Panics if pos > `self.buffered_bytes()`
-    fn split_to(&mut self, pos: usize) -> Bytes;
-    fn get_trailing_bytes_for_checkpoint(&mut self) -> (Vec<u8>, Option<IcebergFileMetadata>);
-    fn close(&mut self) -> (Bytes, Option<IcebergFileMetadata>);
+    fn split_to(&mut self, pos: usize) -> ByteRope;
+    /// Returns the bytes needed to complete the file from the data written so far. The buffered
+    /// data is shared with the writer rather than copied, and stays in the buffer.
+    fn get_trailing_bytes_for_checkpoint(&mut self) -> (FileTail, Option<IcebergFileMetadata>);
+    fn close(&mut self) -> (ByteRope, Option<IcebergFileMetadata>);
 }
 
-pub(crate) fn split_into_parts(mut bytes: Bytes, part_size: usize) -> Vec<Bytes> {
-    let mut parts = Vec::new();
-    while bytes.len() > part_size {
-        let mut part = bytes;
-        let remainder = part.split_off(part_size);
-        parts.push(part);
-        bytes = remainder;
+/// The bytes that complete a partially-uploaded file: `buffered` followed by `trailer`
+#[derive(Debug, Clone, Default)]
+pub struct FileTail {
+    /// Data in the writer's buffer that hasn't been uploaded yet. Between checkpoints, this is
+    /// only appended to or consumed from the front (when parts are uploaded).
+    pub buffered: ByteRope,
+    /// Bytes that finish the file after `buffered` without being part of the buffer, like the
+    /// parquet footer; these change at every checkpoint
+    pub trailer: ByteRope,
+}
+
+impl FileTail {
+    /// The tail of a file whose bytes are all known, and need no trailer
+    pub fn complete(bytes: ByteRope) -> Self {
+        Self {
+            buffered: bytes,
+            trailer: ByteRope::new(),
+        }
     }
-    if !bytes.is_empty() {
-        parts.push(bytes);
+
+    pub fn len(&self) -> usize {
+        self.buffered.len() + self.trailer.len()
     }
-    parts
+
+    pub fn is_empty(&self) -> bool {
+        self.buffered.is_empty() && self.trailer.is_empty()
+    }
+
+    pub fn into_rope(self) -> ByteRope {
+        let mut rope = self.buffered;
+        rope.append(self.trailer);
+        rope
+    }
 }
 
 pub(crate) fn add_suffix_prefix(
@@ -286,35 +310,5 @@ pub(crate) fn add_suffix_prefix(
     match prefix {
         None => format!("{filename}.{suffix}"),
         Some(prefix) => format!("{prefix}-{filename}.{suffix}"),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::sink::split_into_parts;
-    use bytes::Bytes;
-
-    #[test]
-    fn test_split_into_parts() {
-        let data: Bytes = (0..10).collect();
-        let parts = split_into_parts(data.clone(), 3);
-
-        assert_eq!(parts.len(), 4);
-        assert_eq!(parts[0], vec![0, 1, 2]);
-        assert_eq!(parts[1], vec![3, 4, 5]);
-        assert_eq!(parts[2], vec![6, 7, 8]);
-        assert_eq!(parts[3], vec![9]);
-
-        let combined: Vec<u8> = parts.concat();
-        assert_eq!(combined, data);
-
-        let data: Bytes = vec![1, 2].into();
-        let parts = split_into_parts(data.clone(), 10);
-        assert_eq!(parts, vec![data]);
-
-        let data: Bytes = (0..6).collect();
-        let parts = split_into_parts(data.clone(), 3);
-        assert_eq!(parts.len(), 2);
-        assert_eq!(parts.concat(), data);
     }
 }

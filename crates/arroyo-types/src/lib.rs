@@ -377,6 +377,22 @@ impl CheckpointFilePathLayout {
             if compacted { "-compacted" } else { "" }
         )
     }
+
+    /// Path of the out-of-band blob object that a subtask writes for a table in an epoch. It sits
+    /// next to the subtask's table file for the same epoch.
+    pub fn table_blob_path(
+        &self,
+        job_id: &str,
+        operator_id: &str,
+        table: &str,
+        subtask_index: usize,
+        epoch: u32,
+    ) -> String {
+        format!(
+            "{}.blob",
+            self.table_checkpoint_path(job_id, operator_id, table, subtask_index, epoch, false)
+        )
+    }
 }
 
 #[derive(Eq, PartialEq, Hash, Debug, Clone)]

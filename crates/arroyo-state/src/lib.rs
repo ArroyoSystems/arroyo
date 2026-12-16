@@ -8,6 +8,7 @@ use arroyo_types::single_item_hash_map;
 use async_trait::async_trait;
 use bincode::config::Configuration;
 use bincode::{Decode, Encode};
+use bytes::Bytes;
 
 use arroyo_rpc::config::config;
 use arroyo_rpc::df::ArroyoSchema;
@@ -47,8 +48,19 @@ pub struct CheckpointMessage {
 #[derive(Debug)]
 pub enum TableData {
     RecordBatch(RecordBatch),
-    CommitData { data: Vec<u8> },
-    KeyedData { key: Vec<u8>, value: Vec<u8> },
+    CommitData {
+        data: Vec<u8>,
+    },
+    KeyedData {
+        key: Vec<u8>,
+        value: Vec<u8>,
+    },
+    /// Chunks to append to the blob object at `path`; see
+    /// [`tables::global_keyed_map::GlobalKeyedView::put_blob`]
+    Blob {
+        path: String,
+        chunks: Vec<Bytes>,
+    },
 }
 
 pub type StateBackend = parquet::ParquetBackend;

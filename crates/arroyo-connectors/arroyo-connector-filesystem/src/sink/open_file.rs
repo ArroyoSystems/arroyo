@@ -2,18 +2,18 @@ use super::checkpoint::{FileToCommit, FileToCommitType, InProgressFile, InProgre
 use crate::sink::iceberg::metadata::IcebergFileMetadata;
 use crate::sink::map_storage_error;
 use crate::sink::operator::SinkConfig;
+use crate::sink::rope::ByteRope;
 use crate::sink::two_phase_committer::CommitStrategy;
 use crate::sink::uploads::{
     FsResponseData, UploadFuture, create_last_parts_upload_future,
     create_multipart_finalize_future, create_multipart_init_future, create_part_upload_future,
     create_single_file_upload_future,
 };
-use crate::sink::{BatchBufferingWriter, FsEventLogger, MultiPartWriterStats, split_into_parts};
+use crate::sink::{BatchBufferingWriter, FileTail, FsEventLogger, MultiPartWriterStats};
 use arrow::record_batch::RecordBatch;
+use arroyo_rpc::connector_err;
 use arroyo_rpc::errors::DataflowResult;
-use arroyo_rpc::{SerializableBytes, connector_err};
 use arroyo_storage::StorageProvider;
-use bytes::Bytes;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use object_store::MultipartId;
@@ -28,7 +28,7 @@ use tracing::{debug, warn};
 /// This is a minimal type that holds just what's needed to finalize the upload.
 pub struct PendingSingleFile {
     pub path: Arc<Path>,
-    bytes: Bytes,
+    bytes: ByteRope,
     iceberg_metadata: Option<IcebergFileMetadata>,
     storage_provider: Arc<StorageProvider>,
     logger: FsEventLogger,
@@ -36,11 +36,11 @@ pub struct PendingSingleFile {
 
 impl PendingSingleFile {
     /// Returns checkpoint data for this pending file
-    pub fn as_checkpoint(&self) -> InProgressFile {
+    pub fn as_checkpoint(&self) -> InProgressFile<FileTail> {
         InProgressFile {
             path: self.path.to_string(),
             total_size: self.bytes.len(),
-            data: SerializableBytes(self.bytes.clone()),
+            data: FileTail::complete(self.bytes.clone()),
             metadata: self.iceberg_metadata.clone(),
             state: InProgressFileState::SingleFileToFinish,
         }
@@ -52,7 +52,7 @@ impl PendingSingleFile {
         let total_size = self.bytes.len();
 
         self.storage_provider
-            .put_bytes(&self.path, self.bytes.clone())
+            .put_payload(&self.path, self.bytes.into())
             .await
             .map_err(map_storage_error)?;
 
@@ -101,7 +101,7 @@ pub enum OpenFileState<BBW: BatchBufferingWriter> {
     Recovering {
         multipart_id: Arc<MultipartId>,
         parts: Vec<Part>,
-        trailing_bytes: Bytes,
+        trailing_bytes: ByteRope,
         iceberg_metadata: Option<IcebergFileMetadata>,
         total_size: usize,
     },
@@ -112,7 +112,7 @@ pub enum OpenFileState<BBW: BatchBufferingWriter> {
         total_size: usize,
     },
     ClosingSingle {
-        bytes: Bytes,
+        bytes: ByteRope,
         iceberg_metadata: Option<IcebergFileMetadata>,
     },
     Finishing {
@@ -237,7 +237,7 @@ impl<BBW: BatchBufferingWriter + 'static> OpenFile<BBW> {
     }
 
     pub fn from_checkpoint(
-        file: InProgressFile,
+        file: InProgressFile<ByteRope>,
         storage_provider: Arc<StorageProvider>,
         config: &SinkConfig,
         logger: FsEventLogger,
@@ -252,7 +252,7 @@ impl<BBW: BatchBufferingWriter + 'static> OpenFile<BBW> {
             )
         })?;
 
-        let trailing_bytes: Bytes = file.data.0;
+        let trailing_bytes = file.data;
 
         let state = match file.state {
             InProgressFileState::New => OpenFileState::ClosingSingle {
@@ -737,7 +737,7 @@ impl<BBW: BatchBufferingWriter + 'static> OpenFile<BBW> {
     fn write_last_parts(
         &mut self,
         bytes_already_written: u64,
-        bytes: Bytes,
+        bytes: ByteRope,
         multipart_id: Arc<MultipartId>,
         parts: &mut Vec<Part>,
     ) -> Vec<UploadFuture> {
@@ -753,7 +753,7 @@ impl<BBW: BatchBufferingWriter + 'static> OpenFile<BBW> {
             // our last part is bigger than our part size, which isn't allowed by some object stores
             // so we need to split it up
 
-            let part_bytes = split_into_parts(bytes, self.target_part_size_bytes);
+            let part_bytes = bytes.split_into_parts(self.target_part_size_bytes);
 
             debug!(
                 "final multipart upload ({}) is bigger than part size ({}) so splitting into {}",
@@ -840,9 +840,10 @@ impl<BBW: BatchBufferingWriter + 'static> OpenFile<BBW> {
                 iceberg_metadata,
                 total_size,
             } => {
+                let trailing_len = trailing_bytes.len();
                 futures = self.write_last_parts(
                     total_size as u64,
-                    trailing_bytes.clone(),
+                    trailing_bytes,
                     multipart_id.clone(),
                     &mut parts,
                 );
@@ -851,7 +852,7 @@ impl<BBW: BatchBufferingWriter + 'static> OpenFile<BBW> {
                     multipart_id,
                     parts,
                     iceberg_metadata,
-                    total_size: total_size + trailing_bytes.len(),
+                    total_size: total_size + trailing_len,
                 }
             }
             s @ OpenFileState::ClosingSingle { .. }
@@ -993,14 +994,15 @@ impl<BBW: BatchBufferingWriter + 'static> OpenFile<BBW> {
                 bytes,
                 iceberg_metadata,
             } => {
+                let len = bytes.len();
                 let future = create_single_file_upload_future(
                     self.storage_provider.clone(),
                     self.path.clone(),
-                    bytes.clone(),
+                    mem::take(bytes),
                     self.logger.clone(),
                 );
 
-                (future, bytes.len(), iceberg_metadata.take())
+                (future, len, iceberg_metadata.take())
             }
             s => {
                 return Err(connector_err!(
@@ -1021,12 +1023,12 @@ impl<BBW: BatchBufferingWriter + 'static> OpenFile<BBW> {
         Ok(fut)
     }
 
-    pub fn as_checkpoint(&mut self) -> DataflowResult<InProgressFile> {
+    pub fn as_checkpoint(&mut self) -> DataflowResult<InProgressFile<FileTail>> {
         let (data, metadata, state) = match &mut self.state {
             OpenFileState::New { writer } => {
-                let (bytes, metadata) = writer.get_trailing_bytes_for_checkpoint();
+                let (tail, metadata) = writer.get_trailing_bytes_for_checkpoint();
 
-                (bytes, metadata, InProgressFileState::New)
+                (tail, metadata, InProgressFileState::New)
             }
             OpenFileState::MultipartStarting { .. } => {
                 return Err(connector_err!(
@@ -1058,10 +1060,10 @@ impl<BBW: BatchBufferingWriter + 'static> OpenFile<BBW> {
                     })
                     .collect();
 
-                let (bytes, metadata) = writer.get_trailing_bytes_for_checkpoint();
+                let (tail, metadata) = writer.get_trailing_bytes_for_checkpoint();
 
                 (
-                    bytes,
+                    tail,
                     metadata,
                     InProgressFileState::MultipartStarted {
                         multipart_id: multipart_id.to_string(),
@@ -1073,7 +1075,7 @@ impl<BBW: BatchBufferingWriter + 'static> OpenFile<BBW> {
                 bytes,
                 iceberg_metadata,
             } => (
-                bytes.to_vec(),
+                FileTail::complete(bytes.clone()),
                 iceberg_metadata.clone(),
                 InProgressFileState::SingleFileToFinish,
             ),
@@ -1095,7 +1097,7 @@ impl<BBW: BatchBufferingWriter + 'static> OpenFile<BBW> {
         Ok(InProgressFile {
             path: self.path.to_string(),
             total_size: self.stats.bytes_written,
-            data: SerializableBytes(data.into()),
+            data,
             metadata,
             state,
         })

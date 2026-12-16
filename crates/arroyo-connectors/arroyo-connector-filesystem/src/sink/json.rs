@@ -1,10 +1,11 @@
 use super::{
-    BatchBufferingWriter, FsEventLogger, MultiPartWriterStats,
+    BatchBufferingWriter, FileTail, FsEventLogger, MultiPartWriterStats,
     local::{CurrentFileRecovery, LocalWriter},
     parquet::representitive_timestamp,
 };
 use crate::config;
 use crate::sink::iceberg::metadata::IcebergFileMetadata;
+use crate::sink::rope::{ByteRope, ChunkedBuffer};
 use arrow::record_batch::RecordBatch;
 use arroyo_formats::ser::ArrowSerializer;
 use arroyo_rpc::errors::DataflowResult;
@@ -12,7 +13,6 @@ use arroyo_rpc::{
     df::ArroyoSchemaRef,
     formats::{Format, JsonCompression, JsonFormat},
 };
-use bytes::{BufMut, Bytes, BytesMut};
 use flate2::Compression as GzipCompression;
 use flate2::write::GzEncoder;
 use std::time::Duration;
@@ -20,7 +20,7 @@ use std::{fs::File, io::Write, time::Instant};
 
 /// Buffer for JSON data, either uncompressed or wrapped in a gzip encoder.
 ///
-/// Generic over `W: Write` so it can wrap both in-memory buffers (`Writer<BytesMut>`)
+/// Generic over `W: Write` so it can wrap both in-memory buffers (`ChunkedBuffer`)
 /// and file handles (`File`).
 #[allow(clippy::large_enum_variant)]
 enum JsonBuffer<W: Write> {
@@ -130,7 +130,7 @@ impl<W: Write> JsonBuffer<W> {
 }
 
 pub struct JsonWriter {
-    buffer: JsonBuffer<bytes::buf::Writer<BytesMut>>,
+    buffer: JsonBuffer<ChunkedBuffer>,
     serializer: ArrowSerializer,
     event_logger: FsEventLogger,
 }
@@ -150,10 +150,10 @@ impl BatchBufferingWriter for JsonWriter {
         };
 
         let buffer = match compression {
-            JsonCompression::Uncompressed => JsonBuffer::Uncompressed(BytesMut::new().writer()),
+            JsonCompression::Uncompressed => JsonBuffer::Uncompressed(ChunkedBuffer::new()),
             JsonCompression::Gzip => JsonBuffer::Gzipped {
                 encoder: Some(GzEncoder::new(
-                    BytesMut::new().writer(),
+                    ChunkedBuffer::new(),
                     GzipCompression::default(),
                 )),
                 dirty: false,
@@ -183,8 +183,7 @@ impl BatchBufferingWriter for JsonWriter {
 
         for k in self.serializer.serialize(batch) {
             size += k.len() + 1;
-            // Writes are infallible: the underlying Writer<BytesMut>::write() always returns `Ok`.
-            // Ref: https://docs.rs/crate/bytes/1.11.1/source/src/buf/writer.rs#78-83
+            // Writes are infallible: the underlying ChunkedBuffer::write() always returns `Ok`.
             self.buffer
                 .write_all(&k)
                 .expect("Failed to write JSON data");
@@ -210,51 +209,47 @@ impl BatchBufferingWriter for JsonWriter {
     }
 
     fn buffered_bytes(&self) -> usize {
-        self.buffer.writer_ref().get_ref().len()
+        self.buffer.writer_ref().len()
     }
 
-    fn split_to(&mut self, pos: usize) -> Bytes {
-        self.buffer
-            .writer_ref_mut()
-            .get_mut()
-            .split_to(pos)
-            .freeze()
+    fn split_to(&mut self, pos: usize) -> ByteRope {
+        self.buffer.writer_ref_mut().split_to(pos)
     }
 
-    /// The bytes stored in the checkpoint are bytes that we are ready to upload as-is.
-    /// For compressed mode, we finish the current gzip member only if new data was written.
-    fn get_trailing_bytes_for_checkpoint(&mut self) -> (Vec<u8>, Option<IcebergFileMetadata>) {
+    /// The bytes stored in the checkpoint are bytes that we are ready to upload as-is, so there's
+    /// no trailer. For compressed mode, we finish the current gzip member (whose trailer becomes
+    /// part of the buffer) only if new data was written.
+    fn get_trailing_bytes_for_checkpoint(&mut self) -> (FileTail, Option<IcebergFileMetadata>) {
         let bytes = match &mut self.buffer {
-            JsonBuffer::Uncompressed(inner) => inner.get_ref().to_vec(),
-            // Finish is infallible since the underlying Writer<BytesMut>::write() always returns `Ok`.
-            // Ref: https://docs.rs/crate/bytes/1.11.1/source/src/buf/writer.rs#78-83
+            JsonBuffer::Uncompressed(inner) => inner.snapshot(),
+            // Finish is infallible since the underlying ChunkedBuffer::write() always returns `Ok`.
             JsonBuffer::Gzipped { .. } => match self
                 .buffer
                 .finish_gzip_encoder_if_dirty()
                 .expect("Failed to finish gzip encoder at checkpoint")
             {
-                Some(inner) => {
-                    let bytes = inner.get_ref().to_vec();
+                Some(mut inner) => {
+                    let bytes = inner.snapshot();
                     self.buffer.restore_encoder(inner);
                     bytes
                 }
                 // No data written since last checkpoint — return existing buffer
-                None => self.buffer.writer_ref().get_ref().to_vec(),
+                None => self.buffer.writer_ref_mut().snapshot(),
             },
         };
-        (bytes, None)
+        (FileTail::complete(bytes), None)
     }
 
-    fn close(&mut self) -> (Bytes, Option<IcebergFileMetadata>) {
+    fn close(&mut self) -> (ByteRope, Option<IcebergFileMetadata>) {
         let data = match &mut self.buffer {
-            JsonBuffer::Uncompressed(inner) => inner.get_mut().split().freeze(),
+            JsonBuffer::Uncompressed(inner) => inner.take(),
             JsonBuffer::Gzipped { .. } => match self
                 .buffer
                 .finish_gzip_encoder_if_dirty()
                 .expect("Failed to finish gzip encoder at close")
             {
-                Some(inner) => inner.into_inner().split().freeze(),
-                None => self.buffer.writer_ref_mut().get_mut().split().freeze(),
+                Some(mut inner) => inner.take(),
+                None => self.buffer.writer_ref_mut().take(),
             },
         };
 
@@ -482,6 +477,11 @@ mod tests {
 
         // Checkpoint (finishes first gzip member)
         let (checkpoint1, _) = writer.get_trailing_bytes_for_checkpoint();
+        assert!(
+            checkpoint1.trailer.is_empty(),
+            "the gzip trailer is in the buffer"
+        );
+        let checkpoint1 = checkpoint1.into_rope();
 
         // Write second batch
         let batch2 = RecordBatch::try_new(
@@ -495,8 +495,8 @@ mod tests {
         let (final_data, _) = writer.close();
 
         // Combine both parts
-        let mut combined = checkpoint1;
-        combined.extend_from_slice(&final_data);
+        let mut combined = checkpoint1.to_bytes().to_vec();
+        combined.extend_from_slice(&final_data.to_bytes());
 
         // Verify we can decompress the entire multi-member file
         let mut decoder = MultiGzDecoder::new(&combined[..]);
@@ -544,7 +544,7 @@ mod tests {
         );
 
         // Close and verify we can decompress it
-        let (compressed, _) = writer.close();
+        let compressed = writer.close().0.to_bytes();
         let mut decoder = MultiGzDecoder::new(&compressed[..]);
         let mut decompressed = Vec::new();
         decoder.read_to_end(&mut decompressed).unwrap();
@@ -575,7 +575,11 @@ mod tests {
         writer.add_batch_data(&batch);
 
         // Get checkpoint data
-        let (checkpoint_bytes, _) = writer.get_trailing_bytes_for_checkpoint();
+        let checkpoint_bytes = writer
+            .get_trailing_bytes_for_checkpoint()
+            .0
+            .into_rope()
+            .to_bytes();
 
         // Verify checkpoint contains compressed data (starts with gzip magic bytes)
         assert!(checkpoint_bytes.len() >= 2, "Checkpoint should have data");
@@ -873,7 +877,11 @@ mod tests {
         .unwrap();
         writer.add_batch_data(&batch);
 
-        let (checkpoint_bytes, _) = writer.get_trailing_bytes_for_checkpoint();
+        let checkpoint_bytes = writer
+            .get_trailing_bytes_for_checkpoint()
+            .0
+            .into_rope()
+            .to_bytes();
         assert!(!checkpoint_bytes.is_empty(), "Should have data after write");
 
         // Verify the compressed data is valid and contains our value
@@ -908,7 +916,8 @@ mod tests {
         .unwrap();
         writer.add_batch_data(&batch);
 
-        // Checkpoint (finalizes gzip member). This returns a *copy* of the buffer.
+        // Checkpoint (finalizes gzip member). This returns a snapshot of the buffer, which stays
+        // in the buffer.
         let (checkpoint_bytes, _) = writer.get_trailing_bytes_for_checkpoint();
 
         // Simulate the upload layer draining the buffer (as would happen in real use).
@@ -919,8 +928,8 @@ mod tests {
         let (close_bytes, _) = writer.close();
 
         // Verify combined bytes remain valid gzip and contain the value exactly once.
-        let mut combined = checkpoint_bytes;
-        combined.extend_from_slice(&close_bytes);
+        let mut combined = checkpoint_bytes.into_rope().to_bytes().to_vec();
+        combined.extend_from_slice(&close_bytes.to_bytes());
 
         let mut decoder = MultiGzDecoder::new(&combined[..]);
         let mut decompressed = Vec::new();

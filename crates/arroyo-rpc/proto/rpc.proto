@@ -404,12 +404,15 @@ message GlobalKeyedTableConfig {
 message GlobalKeyedTableTaskCheckpointMetadata {
   repeated string files = 1;
   map<uint32, bytes> commit_data_by_subtask = 2;
+  // out-of-band blob objects referenced by values in `files` (see arroyo_state::BlobRef)
+  repeated string blob_files = 3;
 }
 
 message GlobalKeyedTableSubtaskCheckpointMetadata {
   uint32 subtask_index = 1;
   optional string file = 2;
   optional bytes commit_data = 3;
+  repeated string blob_files = 4;
 }
 
 message ExpiringKeyedTimeTableConfig {

@@ -1422,6 +1422,7 @@ dependencies = [
  "arroyo-types",
  "async-trait",
  "bincode",
+ "bytes",
  "datafusion",
  "futures",
  "lazy_static",
@@ -1432,6 +1433,7 @@ dependencies = [
  "prost 0.14.4",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
 ]
