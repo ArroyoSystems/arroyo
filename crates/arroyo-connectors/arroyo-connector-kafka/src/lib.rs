@@ -18,7 +18,9 @@ use rdkafka::{
     ClientConfig, ClientContext, Message, Offset, TopicPartitionList,
     client::OAuthToken,
     consumer::{Consumer, ConsumerContext},
+    error::{KafkaError, KafkaResult},
     producer::ProducerContext,
+    types::RDKafkaErrorCode,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -33,7 +35,7 @@ use tokio::sync::oneshot;
 use tokio::sync::oneshot::Receiver;
 use tokio::time::timeout;
 use tonic::Status;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 use typify::import_types;
 
 use arroyo_connector_common::send;
@@ -922,16 +924,6 @@ impl KafkaTester {
     }
 }
 
-impl SourceOffset {
-    fn get_offset(&self) -> Offset {
-        match self {
-            SourceOffset::Earliest => Offset::Beginning,
-            SourceOffset::Latest => Offset::End,
-            SourceOffset::Group => Offset::Stored,
-        }
-    }
-}
-
 pub fn client_configs(
     connection: &KafkaConfig,
     table: Option<KafkaTable>,
@@ -992,7 +984,25 @@ impl Context {
     }
 }
 
-impl ConsumerContext for Context {}
+impl ConsumerContext for Context {
+    /// Reports the outcome of the asynchronous offset commits issued by the Kafka
+    /// source at each checkpoint. Without this callback a failed commit is silent and
+    /// the consumer group's position stops advancing while the pipeline keeps running.
+    fn commit_callback(&self, result: KafkaResult<()>, offsets: &TopicPartitionList) {
+        let partitions: Vec<_> = offsets
+            .elements()
+            .iter()
+            .map(|p| (p.topic().to_string(), p.partition(), p.offset()))
+            .collect();
+        match result {
+            Ok(()) => debug!("committed kafka offsets {:?}", partitions),
+            Err(KafkaError::ConsumerCommit(RDKafkaErrorCode::NoOffset)) => {
+                debug!("no kafka offsets to commit")
+            }
+            Err(e) => warn!("failed to commit kafka offsets {:?}: {}", partitions, e),
+        }
+    }
+}
 
 impl ProducerContext for Context {
     type DeliveryOpaque = ();
