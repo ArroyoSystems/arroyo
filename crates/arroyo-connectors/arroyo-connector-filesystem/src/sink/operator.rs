@@ -2,7 +2,7 @@ use super::checkpoint::{self, FileData, FileToCommit, FilesCheckpointV3, InProgr
 use super::delta::{commit_files_to_delta, load_or_create_table};
 use super::iceberg::IcebergTable;
 use super::parquet::representitive_timestamp;
-use super::partitioning::{Partitioner, PartitionerMode};
+use super::partitioning::PartitionerMode;
 use super::rope::ByteRope;
 use super::uploads::{FsResponse, UploadFuture};
 use super::{
@@ -13,6 +13,7 @@ use crate::TableFormat;
 use crate::config::{self, FilenameStrategy, NamingConfig};
 use crate::sink::open_file::{CommitPreparation, OpenFile, PendingSingleFile};
 use crate::sink::two_phase_committer::CommitStrategy;
+use arrow::array::ArrayRef;
 use arrow::record_batch::RecordBatch;
 use arrow::row::OwnedRow;
 use arroyo_operator::context::{Collector, OperatorContext};
@@ -29,7 +30,6 @@ use arroyo_storage::StorageProvider;
 use arroyo_types::{CheckpointBarrier, SignalMessage, TaskInfo, Watermark};
 use async_trait::async_trait;
 use bincode::config as bincode_config;
-use datafusion::physical_expr::PhysicalExpr;
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use object_store::path::Path;
@@ -93,7 +93,6 @@ impl SinkConfig {
 
 pub struct SinkContext {
     storage_provider: Arc<StorageProvider>,
-    partitioner: Arc<Partitioner>,
     schema: ArroyoSchemaRef,
     iceberg_schema: Option<iceberg::spec::SchemaRef>,
     task_info: Arc<TaskInfo>,
@@ -237,10 +236,6 @@ impl SinkContext {
 
         Ok(SinkContext {
             storage_provider: Arc::new(provider),
-            partitioner: Arc::new(Partitioner::new(
-                config.partitioner_mode.clone(),
-                &schema.schema,
-            )?),
             schema,
             iceberg_schema,
             task_info: task_info.clone(),
@@ -254,7 +249,7 @@ impl<BBW: BatchBufferingWriter> ActiveState<BBW> {
         &mut self,
         config: &SinkConfig,
         context: &SinkContext,
-        partition: &Option<OwnedRow>,
+        key_values: Option<&[ArrayRef]>,
     ) -> String {
         let filename_strategy = config.file_naming.strategy.unwrap_or_default();
 
@@ -277,8 +272,8 @@ impl<BBW: BatchBufferingWriter> ActiveState<BBW> {
             config.file_naming.suffix.as_ref().unwrap(),
         );
 
-        if let Some(partition) = partition
-            && let Some(hive) = context.partitioner.hive_path(partition)
+        if let Some(key_values) = key_values
+            && let Some(hive) = config.partitioner_mode.hive_path(key_values)
         {
             filename = format!("{hive}/{filename}");
         }
@@ -292,6 +287,7 @@ impl<BBW: BatchBufferingWriter> ActiveState<BBW> {
         logger: FsEventLogger,
         context: &SinkContext,
         partition: &Option<OwnedRow>,
+        key_values: Option<&[ArrayRef]>,
         representative_ts: SystemTime,
     ) -> DataflowResult<&mut OpenFile<BBW>> {
         let file = self
@@ -300,7 +296,7 @@ impl<BBW: BatchBufferingWriter> ActiveState<BBW> {
             .and_then(|f| self.open_files.get(f));
 
         if file.is_none() || !file.unwrap().is_writable() {
-            let file_path = self.next_file_path(config, context, partition);
+            let file_path = self.next_file_path(config, context, key_values);
             let path = Arc::new(Path::from(file_path));
 
             let batch_writer = BBW::new(
@@ -530,43 +526,45 @@ impl<BBW: BatchBufferingWriter + Send + 'static> FileSystemSinkV2<BBW> {
         }
     }
 
-    async fn write_partitions(
+    /// Writes `sub_batch` to the file of its partition, given as its key and key values
+    async fn write_partition(
         &mut self,
-        partitions: Vec<(Option<OwnedRow>, RecordBatch)>,
+        partition_key: Option<OwnedRow>,
+        key_values: Option<&[ArrayRef]>,
+        sub_batch: RecordBatch,
     ) -> DataflowResult<()> {
         let timestamp_index = self.context.as_ref().unwrap().schema.timestamp_index;
-        for (partition_key, sub_batch) in partitions {
-            let representative_timestamp =
-                representitive_timestamp(sub_batch.column(timestamp_index)).map_err(|e| {
-                    connector_err!(
-                        Internal,
-                        NoRetry,
-                        source: e,
-                        "failed to get representative timestamp"
-                    )
-                })?;
+        let representative_timestamp = representitive_timestamp(sub_batch.column(timestamp_index))
+            .map_err(|e| {
+                connector_err!(
+                    Internal,
+                    NoRetry,
+                    source: e,
+                    "failed to get representative timestamp"
+                )
+            })?;
 
-            let file = self.active.get_or_create_file(
-                &self.config,
-                self.event_logger.clone(),
-                self.context.as_ref().unwrap(),
-                &partition_key,
-                representative_timestamp,
-            )?;
-            let future = file.add_batch(&sub_batch)?;
+        let file = self.active.get_or_create_file(
+            &self.config,
+            self.event_logger.clone(),
+            self.context.as_ref().unwrap(),
+            &partition_key,
+            key_values,
+            representative_timestamp,
+        )?;
+        let future = file.add_batch(&sub_batch)?;
 
-            if let Some(future) = future {
-                let futures = self.upload.pending_uploads.lock().await;
-                futures.push(future);
-            }
+        if let Some(future) = future {
+            let futures = self.upload.pending_uploads.lock().await;
+            futures.push(future);
+        }
 
-            if self
-                .upload
-                .roll_file_if_ready(&self.config.rolling_policies, self.watermark, file)
-                .await?
-            {
-                self.active.active_partitions.remove(&partition_key);
-            }
+        if self
+            .upload
+            .roll_file_if_ready(&self.config.rolling_policies, self.watermark, file)
+            .await?
+        {
+            self.active.active_partitions.remove(&partition_key);
         }
 
         Ok(())
@@ -678,23 +676,7 @@ impl<BBW: BatchBufferingWriter + Send + 'static> ArrowOperator for FileSystemSin
         _ctx: &mut OperatorContext,
         _collector: &mut dyn Collector,
     ) -> DataflowResult<()> {
-        let partitioner = &self.context.as_ref().unwrap().partitioner;
-
-        let partitions: Vec<(Option<OwnedRow>, RecordBatch)> = if partitioner.is_partitioned() {
-            partitioner
-                .partition(&batch)?
-                .into_iter()
-                .map(|(k, b)| (Some(k), b))
-                .collect()
-        } else {
-            vec![(None, batch)]
-        };
-
-        self.write_partitions(partitions).await
-    }
-
-    fn fallback_partition_exprs(&self) -> Option<Vec<Arc<dyn PhysicalExpr>>> {
-        self.context.as_ref()?.partitioner.partition_exprs()
+        self.write_partition(None, None, batch).await
     }
 
     fn flush_before_watermark(&self) -> bool {
@@ -707,11 +689,11 @@ impl<BBW: BatchBufferingWriter + Send + 'static> ArrowOperator for FileSystemSin
         _: &mut OperatorContext,
         _: &mut dyn Collector,
     ) -> DataflowResult<()> {
-        let partitions = batch
-            .iter()
-            .map(|p| (Some(p.key.owned()), p.batch))
-            .collect();
-        self.write_partitions(partitions).await
+        for p in batch.iter() {
+            self.write_partition(Some(p.key.owned()), Some(&p.key_values), p.batch)
+                .await?;
+        }
+        Ok(())
     }
 
     fn future_to_poll(

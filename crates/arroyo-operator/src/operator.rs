@@ -14,7 +14,7 @@ use arroyo_datastream::logical::{DylibUdfConfig, PythonUdfConfig};
 use arroyo_metrics::TaskCounters;
 use arroyo_rpc::config::config;
 use arroyo_rpc::df::ArroyoSchema;
-use arroyo_rpc::errors::DataflowResult;
+use arroyo_rpc::errors::{DataflowError, DataflowResult};
 use arroyo_rpc::grpc::rpc::{TableConfig, TaskCheckpointEventType};
 use arroyo_rpc::{ControlMessage, ControlResp};
 use arroyo_state::tables::table_manager::TableManager;
@@ -34,7 +34,6 @@ use datafusion::logical_expr::{
     AggregateUDF, HigherOrderUDF, ScalarUDF, Signature, TypeSignature, Volatility, WindowUDF,
     create_udaf,
 };
-use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::{ExecutionPlan, displayable};
 use dlopen2::wrapper::Container;
 use futures::future::OptionFuture;
@@ -490,33 +489,34 @@ impl ChainedOperator {
         }
     }
 
-    fn configure_partitioned_input(&mut self) -> DataflowResult<()> {
+    /// Groups this operator's input by the key columns of its input schema and delivers it
+    /// through `process_partitioned`, without the key columns. Called before `on_start`, as this
+    /// also removes the key columns from the operator's input schemas.
+    pub fn configure_partitioned_input(&mut self) -> DataflowResult<()> {
+        let Some(schema) = self.context.in_schemas.first().cloned() else {
+            return Err(DataflowError::ArgumentError(
+                "partitioned input requires an input".into(),
+            ));
+        };
+        if self.context.in_schemas.iter().any(|s| *s != schema) {
+            return Err(DataflowError::ArgumentError(
+                "all partitioned inputs must have the same schema".into(),
+            ));
+        }
         let limits = config()
             .pipeline
             .worker
             .coalescing
             .clone()
             .unwrap_or_default();
-        if !limits.enabled || self.next.is_some() {
-            return Ok(());
-        }
-        let Some((schema, rest)) = self.context.in_schemas.split_first() else {
-            return Ok(());
-        };
-        if rest
-            .iter()
-            .any(|s| s.schema != schema.schema || s.timestamp_index != schema.timestamp_index)
-        {
-            return Ok(());
-        }
-        let Some(expressions) = self.operator.fallback_partition_exprs() else {
-            return Ok(());
-        };
         self.partitioned_input = Some(Box::new(PartitionedInput::new(
-            &schema.schema,
-            expressions,
-            limits,
+            &schema,
+            limits.enabled.then_some(limits),
         )?));
+        let unkeyed = Arc::new(schema.schema_without_keys()?);
+        for s in &mut self.context.in_schemas {
+            *s = unkeyed.clone();
+        }
         Ok(())
     }
 
@@ -672,8 +672,7 @@ impl ChainedOperator {
                 .map_err(|e| e.with_operator(ctx.task_info.operator_id.clone()))?;
         }
 
-        self.configure_partitioned_input()
-            .map_err(|e| e.with_operator(self.context.task_info.operator_id.clone()))
+        Ok(())
     }
 
     async fn process_batch_index<'a, 'b>(
@@ -1291,10 +1290,10 @@ pub trait ArrowOperator: Send + 'static {
         collector: &mut dyn Collector,
     ) -> DataflowResult<()>;
 
-    /// Called instead of `process_batch` for a sink whose input is partitioned (see
-    /// `fallback_partition_exprs`). The runtime delivers the input grouped by key, each key at
-    /// most once per call, and delivers every row before the checkpoint barrier or close that
-    /// follows it.
+    /// Called instead of `process_batch` for an operator whose input is partitioned (its incoming
+    /// edges are `Partitioned`). The runtime delivers the input grouped by key with the key
+    /// columns removed, each key at most once per call, and delivers every row before the
+    /// checkpoint barrier or close that follows it.
     #[allow(unused_variables)]
     async fn process_partitioned(
         &mut self,
@@ -1303,14 +1302,6 @@ pub trait ArrowOperator: Send + 'static {
         collector: &mut dyn Collector,
     ) -> DataflowResult<()> {
         unimplemented!("{} does not support partitioned input", self.name())
-    }
-
-    /// For a sink, the expressions that partition its input, for plans that do not carry the
-    /// partition key. Returning `Some` makes the runtime group the input by these expressions
-    /// and deliver it through `process_partitioned`. Called once, after `on_start`, and only
-    /// for an operator that is alone in its chain.
-    fn fallback_partition_exprs(&self) -> Option<Vec<Arc<dyn PhysicalExpr>>> {
-        None
     }
 
     /// Whether a partitioned input is flushed when the watermark advances

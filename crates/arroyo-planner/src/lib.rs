@@ -62,7 +62,6 @@ use crate::functions::{is_json_union, serialize_outgoing_json};
 use crate::rewriters::{SourceMetadataVisitor, TimeWindowUdfChecker, UnnestRewriter};
 
 use crate::extension::key_calculation::{KeyCalculationExtension, KeysOrExprs};
-use crate::extension::projection::ProjectionExtension;
 use crate::udafs::EmptyUdaf;
 use arroyo_connectors::connectors;
 use arroyo_datastream::logical::LogicalProgram;
@@ -82,7 +81,6 @@ use datafusion::logical_expr;
 use datafusion::logical_expr::expr_rewriter::FunctionRewrite;
 use datafusion::logical_expr::planner::ExprPlanner;
 use datafusion::optimizer::Analyzer;
-use datafusion::prelude::col;
 use sqlparser::ast::{Set, Statement};
 use sqlparser::dialect::ArroyoDialect;
 use sqlparser::parser::{Parser, ParserError};
@@ -781,13 +779,10 @@ fn maybe_add_key_extension_to_sink(plan: LogicalPlan) -> Result<LogicalPlan> {
         return Ok(plan);
     };
 
-    let Some(partition_exprs) = sink.table.partition_exprs() else {
-        return Ok(plan);
-    };
-
-    if partition_exprs.is_empty() {
+    if !sink.is_partitioned() {
         return Ok(plan);
     }
+    let partition_exprs = sink.table.partition_exprs().unwrap();
 
     let inputs = plan
         .inputs()
@@ -804,20 +799,8 @@ fn maybe_add_key_extension_to_sink(plan: LogicalPlan) -> Result<LogicalPlan> {
         })
         .collect::<Result<_>>()?;
 
-    // insert an unkey projection after the key-by
-    let unkey = LogicalPlan::Extension(Extension {
-        node: Arc::new(
-            ProjectionExtension::new(
-                inputs,
-                Some("unkey".to_string()),
-                sink.schema().iter().map(|(_, f)| col(f.name())).collect(),
-            )
-            .shuffled(),
-        ),
-    });
-
     let sink = sink.clone();
-    let node = sink.with_exprs_and_inputs(vec![], vec![unkey])?;
+    let node = sink.with_exprs_and_inputs(vec![], inputs)?;
 
     Ok(LogicalPlan::Extension(Extension { node }))
 }
