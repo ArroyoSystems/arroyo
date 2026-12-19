@@ -60,8 +60,8 @@ async fn test_udf() {
         .unwrap();
 }
 
-/// Returns the names of the fields each shuffle edge in the planned program routes on
-async fn shuffle_routing_keys(sql: &str) -> Vec<Vec<String>> {
+/// Returns the names of the key fields of each partitioned edge in the planned program
+async fn partitioned_edge_keys(sql: &str) -> Vec<Vec<String>> {
     let program = parse_and_get_program(sql, get_test_schema_provider(), SqlConfig::default())
         .await
         .unwrap()
@@ -70,11 +70,11 @@ async fn shuffle_routing_keys(sql: &str) -> Vec<Vec<String>> {
     program
         .graph
         .edge_weights()
-        .filter(|e| e.edge_type == LogicalEdgeType::Shuffle)
+        .filter(|e| e.edge_type == LogicalEdgeType::Partitioned)
         .map(|e| {
             let fields = e.schema.schema.fields();
             e.schema
-                .routing_keys()
+                .storage_keys()
                 .into_iter()
                 .flatten()
                 .map(|i| fields[*i].name().clone())
@@ -84,7 +84,7 @@ async fn shuffle_routing_keys(sql: &str) -> Vec<Vec<String>> {
 }
 
 #[test(tokio::test)]
-async fn test_iceberg_partition_shuffle_routes_on_partition_keys() {
+async fn test_iceberg_sink_partitioned_on_partition_keys() {
     let sql = r#"
     create table impulse with (connector = 'impulse', event_rate = 100);
 
@@ -99,8 +99,7 @@ async fn test_iceberg_partition_shuffle_routes_on_partition_keys() {
         'catalog.rest.url' = 'http://localhost:8118/catalog',
         type = 'sink',
         table_name = 'events',
-        format = 'parquet',
-        'shuffle_by_partition.enabled' = true
+        format = 'parquet'
     ) PARTITIONED BY (day(ts), bucket(pg, 32), identity(cluster));
 
     insert into sink
@@ -110,13 +109,13 @@ async fn test_iceberg_partition_shuffle_routes_on_partition_keys() {
     "#;
 
     assert_eq!(
-        shuffle_routing_keys(sql).await,
+        partitioned_edge_keys(sql).await,
         vec![vec!["__key_0", "__key_1", "__key_2"]]
     );
 }
 
 #[test(tokio::test)]
-async fn test_filesystem_partition_shuffle_routes_on_partition_key() {
+async fn test_filesystem_sink_partitioned_on_partition_key() {
     let sql = r#"
     create table impulse with (connector = 'impulse', event_rate = 100);
 
@@ -128,8 +127,7 @@ async fn test_filesystem_partition_shuffle_routes_on_partition_key() {
         path = 's3://my-bucket/events',
         type = 'sink',
         format = 'parquet',
-        'partitioning.fields' = [cluster],
-        'shuffle_by_partition.enabled' = true
+        'partitioning.fields' = [cluster]
     );
 
     insert into sink
@@ -137,5 +135,5 @@ async fn test_filesystem_partition_shuffle_routes_on_partition_key() {
     from impulse;
     "#;
 
-    assert_eq!(shuffle_routing_keys(sql).await, vec![vec!["__key_0"]]);
+    assert_eq!(partitioned_edge_keys(sql).await, vec![vec!["__key_0"]]);
 }
