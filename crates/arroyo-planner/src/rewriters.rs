@@ -217,6 +217,7 @@ impl SourceRewriter<'_> {
             remote,
             table_scan.table_name.clone(),
             Self::watermark_expression(table)?,
+            table.idle_time,
         )
         .map_err(|err| {
             DataFusionError::Internal(format!("failed to create watermark expression: {err}"))
