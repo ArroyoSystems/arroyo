@@ -20,7 +20,7 @@ use arroyo_operator::context::{BatchReceiver, BatchSender, OperatorContext, batc
 use arroyo_operator::operator::Registry;
 use arroyo_operator::operator::{ChainedOperator, ConstructedOperator, OperatorNode, SourceNode};
 use arroyo_planner::physical::new_registry;
-use arroyo_rpc::config::config;
+use arroyo_rpc::config::{PartitionRouting, config};
 use arroyo_rpc::df::ArroyoSchema;
 use arroyo_rpc::errors::{DataflowError, StateError};
 use arroyo_rpc::grpc::rpc::CheckpointManifest;
@@ -239,6 +239,19 @@ impl Program {
 
         let registry = Arc::new(registry);
 
+        let partition_routing = config().pipeline.worker.partition_routing.clone();
+        // whether an edge sends each row to the downstream subtask for its key, rather than to the
+        // subtask with the same index
+        let shuffles = |edge: &LogicalEdge, target: &LogicalNode| match edge.edge_type {
+            LogicalEdgeType::Forward => false,
+            LogicalEdgeType::Shuffle | LogicalEdgeType::LeftJoin | LogicalEdgeType::RightJoin => {
+                true
+            }
+            LogicalEdgeType::Partitioned => {
+                partition_routing.get(&target.node_id) == Some(&PartitionRouting::Shuffle)
+            }
+        };
+
         let mut parallelism_map = HashMap::new();
         for task in assignments {
             *(parallelism_map.entry(&task.task_id).or_insert(0usize)) += 1;
@@ -262,16 +275,15 @@ impl Program {
 
             let in_queue_count = logical
                 .edges_directed(idx, Direction::Incoming)
-                .map(|edge| match edge.weight().edge_type {
-                    LogicalEdgeType::Forward | LogicalEdgeType::Partitioned => 1,
-                    LogicalEdgeType::Shuffle
-                    | LogicalEdgeType::LeftJoin
-                    | LogicalEdgeType::RightJoin => {
+                .map(|edge| {
+                    if shuffles(edge.weight(), &logical[idx]) {
                         let upstream = &logical[edge.source()];
                         parallelism_map
                             .get(&upstream.node_id)
                             .copied()
                             .unwrap_or(upstream.parallelism) as u32
+                    } else {
+                        1
                     }
                 })
                 .sum();
@@ -330,17 +342,31 @@ impl Program {
                 .collect();
             assert_ne!(to_nodes.len(), 0, "failed to find to nodes");
 
-            match edge.edge_type {
-                LogicalEdgeType::Forward | LogicalEdgeType::Partitioned => {
-                    if from_nodes.len() != to_nodes.len() && !from_nodes.is_empty() {
-                        panic!(
-                            "cannot create a forward connection between nodes of different parallelism"
-                        );
-                    }
-                    for (f, t) in from_nodes.iter().zip(&to_nodes) {
+            if !shuffles(edge, logical_out_node) {
+                if from_nodes.len() != to_nodes.len() && !from_nodes.is_empty() {
+                    panic!(
+                        "cannot create a forward connection between nodes of different parallelism"
+                    );
+                }
+                for (f, t) in from_nodes.iter().zip(&to_nodes) {
+                    let (tx, rx) = batch_bounded(queue_size);
+                    let edge = PhysicalGraphEdge {
+                        edge_idx: 0,
+                        in_logical_idx: logical_in_node_idx.index(),
+                        out_logical_idx: logical_out_node_idx.index(),
+                        schema: edge.schema.clone(),
+                        edge: edge.edge_type,
+                        tx: Some(tx),
+                        rx: Some(rx),
+                    };
+                    physical.add_edge(*f, *t, edge);
+                }
+            } else {
+                for f in &from_nodes {
+                    for (idx, t) in to_nodes.iter().enumerate() {
                         let (tx, rx) = batch_bounded(queue_size);
                         let edge = PhysicalGraphEdge {
-                            edge_idx: 0,
+                            edge_idx: idx,
                             in_logical_idx: logical_in_node_idx.index(),
                             out_logical_idx: logical_out_node_idx.index(),
                             schema: edge.schema.clone(),
@@ -349,25 +375,6 @@ impl Program {
                             rx: Some(rx),
                         };
                         physical.add_edge(*f, *t, edge);
-                    }
-                }
-                LogicalEdgeType::Shuffle
-                | LogicalEdgeType::LeftJoin
-                | LogicalEdgeType::RightJoin => {
-                    for f in &from_nodes {
-                        for (idx, t) in to_nodes.iter().enumerate() {
-                            let (tx, rx) = batch_bounded(queue_size);
-                            let edge = PhysicalGraphEdge {
-                                edge_idx: idx,
-                                in_logical_idx: logical_in_node_idx.index(),
-                                out_logical_idx: logical_out_node_idx.index(),
-                                schema: edge.schema.clone(),
-                                edge: edge.edge_type,
-                                tx: Some(tx),
-                                rx: Some(rx),
-                            };
-                            physical.add_edge(*f, *t, edge);
-                        }
                     }
                 }
             }

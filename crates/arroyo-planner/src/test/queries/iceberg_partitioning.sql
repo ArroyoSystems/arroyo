@@ -18,8 +18,7 @@ create table sink (
     type = 'sink',
     table_name = 'my-ice-table',
     format = 'parquet',
-    'rolling_policy.interval' = interval '30 seconds',
-    'shuffle_by_partition.enabled' = true
+    'rolling_policy.interval' = interval '30 seconds'
 ) PARTITIONED BY (
     bucket(count, 4),
     truncate(count, 1),
