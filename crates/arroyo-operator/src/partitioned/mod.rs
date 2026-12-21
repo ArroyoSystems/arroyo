@@ -6,17 +6,16 @@ use arrow::array::{
     make_array,
 };
 use arrow::compute::{concat_batches, interleave};
-use arrow::datatypes::{DataType, Schema};
+use arrow::datatypes::DataType;
 use arrow::error::ArrowError;
 use arrow::row::{Row, RowConverter, Rows, SortField};
 use arroyo_rpc::config::CoalescingConfig;
+use arroyo_rpc::df::ArroyoSchema;
 use arroyo_rpc::errors::{DataflowError, DataflowResult};
-use datafusion::common::{HashMap, Result as DFResult};
-use datafusion::physical_expr::PhysicalExpr;
-use std::sync::Arc;
+use datafusion::common::HashMap;
 use tokio::time::Instant;
 
-/// An operator's input grouped by partition key.
+/// An operator's input grouped by partition key, without the key columns.
 ///
 /// Each key appears at most once. The rows of a partition keep their arrival order, and
 /// partitions are ordered by the first arrival of their key.
@@ -27,12 +26,16 @@ pub struct PartitionedBatch {
     offsets: Vec<usize>,
     /// Row-encoded keys, one per partition
     key_rows: Rows,
+    /// The key columns, one row per partition
+    key_values: Vec<ArrayRef>,
 }
 
 /// One partition of a [`PartitionedBatch`]
 pub struct Partition<'a> {
     /// The row-encoded key. Byte-equal keys are equal partitions.
     pub key: Row<'a>,
+    /// The key's values, a single-row array per key column
+    pub key_values: Vec<ArrayRef>,
     /// This partition's rows (a zero-copy slice of the grouped data)
     pub batch: RecordBatch,
 }
@@ -46,47 +49,68 @@ impl PartitionedBatch {
         self.data.num_rows()
     }
 
+    /// All rows, ordered by partition
+    pub fn data(&self) -> &RecordBatch {
+        &self.data
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = Partition<'_>> {
         self.offsets.windows(2).enumerate().map(|(i, w)| Partition {
             key: self.key_rows.row(i),
+            key_values: self.key_values.iter().map(|k| k.slice(i, 1)).collect(),
             batch: self.data.slice(w[0], w[1] - w[0]),
         })
     }
 }
 
-/// Buffers a sink's input and groups it by partition key when a limit is reached or it is
-/// flushed
+/// Buffers an operator's input and groups it by the key columns of its schema when a limit is
+/// reached or it is flushed
 pub(crate) struct PartitionedInput {
-    expressions: Vec<Arc<dyn PhysicalExpr>>,
+    key_indices: Vec<usize>,
+    /// The columns delivered to the operator: all but the keys
+    value_indices: Vec<usize>,
     converter: RowConverter,
-    limits: CoalescingConfig,
-    /// Buffered pieces, in arrival order
+    /// When `None` (coalescing is disabled), each batch is grouped as it arrives
+    limits: Option<CoalescingConfig>,
+    /// Buffered pieces, without the key columns, in arrival order
     pieces: Vec<RecordBatch>,
     /// Row-encoded keys of every buffered row, in arrival order
     rows: Rows,
     bytes: usize,
-    /// When the buffer must be flushed; set exactly when it is non-empty
+    /// When the buffer must be flushed; set when it is non-empty and coalescing is enabled
     deadline: Option<Instant>,
 }
 
 impl PartitionedInput {
     pub(crate) fn new(
-        schema: &Schema,
-        expressions: Vec<Arc<dyn PhysicalExpr>>,
-        limits: CoalescingConfig,
+        schema: &ArroyoSchema,
+        limits: Option<CoalescingConfig>,
     ) -> DataflowResult<Self> {
-        if limits.max_rows == 0 || limits.max_bytes == 0 || limits.max_delay.is_zero() {
+        if let Some(limits) = &limits
+            && (limits.max_rows == 0 || limits.max_bytes == 0 || limits.max_delay.is_zero())
+        {
             return Err(DataflowError::ArgumentError(
                 "partitioned-input limits must be positive".into(),
             ));
         }
-        let fields = expressions
+        let key_indices = schema
+            .storage_keys()
+            .filter(|keys| !keys.is_empty())
+            .ok_or_else(|| {
+                DataflowError::ArgumentError("partitioned input has no key columns".into())
+            })?
+            .clone();
+        let value_indices = (0..schema.schema.fields().len())
+            .filter(|i| !key_indices.contains(i))
+            .collect();
+        let fields = key_indices
             .iter()
-            .map(|expr| Ok(SortField::new(expr.data_type(schema)?)))
-            .collect::<DFResult<_>>()?;
+            .map(|i| SortField::new(schema.schema.field(*i).data_type().clone()))
+            .collect();
         let converter = RowConverter::new(fields)?;
         Ok(Self {
-            expressions,
+            key_indices,
+            value_indices,
             rows: converter.empty_rows(0, 0),
             converter,
             limits,
@@ -106,16 +130,20 @@ impl PartitionedInput {
             return Ok(None);
         }
         let keys: Vec<ArrayRef> = self
-            .expressions
+            .key_indices
             .iter()
-            .map(|expr| expr.evaluate(&batch)?.into_array(batch.num_rows()))
-            .collect::<DFResult<_>>()?;
+            .map(|i| batch.column(*i).clone())
+            .collect();
         self.converter.append(&mut self.rows, &keys)?;
+        let batch = batch.project(&self.value_indices)?;
         self.bytes += record_batch_slice_memory_size(&batch);
         self.pieces.push(batch);
+        let Some(limits) = &self.limits else {
+            return self.flush();
+        };
         self.deadline
-            .get_or_insert_with(|| Instant::now() + *self.limits.max_delay);
-        if self.rows.num_rows() >= self.limits.max_rows || self.bytes >= self.limits.max_bytes {
+            .get_or_insert_with(|| Instant::now() + *limits.max_delay);
+        if self.rows.num_rows() >= limits.max_rows || self.bytes >= limits.max_bytes {
             self.flush()
         } else {
             Ok(None)
@@ -124,7 +152,8 @@ impl PartitionedInput {
 
     /// Groups everything buffered by key and empties the buffer
     pub(crate) fn flush(&mut self) -> DataflowResult<Option<PartitionedBatch>> {
-        if self.deadline.take().is_none() {
+        self.deadline = None;
+        if self.pieces.is_empty() {
             return Ok(None);
         }
         self.bytes = 0;
@@ -196,11 +225,13 @@ impl PartitionedInput {
         for i in &first_rows {
             key_rows.push(self.rows.row(*i));
         }
+        let key_values = self.converter.convert_rows(key_rows.iter())?;
 
         Ok(PartitionedBatch {
             data,
             offsets,
             key_rows,
+            key_values,
         })
     }
 }

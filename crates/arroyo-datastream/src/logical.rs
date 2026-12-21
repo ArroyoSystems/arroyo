@@ -49,6 +49,7 @@ pub enum LogicalEdgeType {
     Shuffle,
     LeftJoin,
     RightJoin,
+    Partitioned,
 }
 
 impl Display for LogicalEdgeType {
@@ -58,6 +59,7 @@ impl Display for LogicalEdgeType {
             LogicalEdgeType::Shuffle => write!(f, "⤨"),
             LogicalEdgeType::LeftJoin => write!(f, "-[left]⤨"),
             LogicalEdgeType::RightJoin => write!(f, "-[right]⤨"),
+            LogicalEdgeType::Partitioned => write!(f, "-[partitioned]→"),
         }
     }
 }
@@ -70,6 +72,7 @@ impl From<arroyo_rpc::grpc::api::EdgeType> for LogicalEdgeType {
             EdgeType::Shuffle => LogicalEdgeType::Shuffle,
             EdgeType::LeftJoin => LogicalEdgeType::LeftJoin,
             EdgeType::RightJoin => LogicalEdgeType::RightJoin,
+            EdgeType::Partitioned => LogicalEdgeType::Partitioned,
         }
     }
 }
@@ -81,6 +84,7 @@ impl From<LogicalEdgeType> for api::EdgeType {
             LogicalEdgeType::Shuffle => EdgeType::Shuffle,
             LogicalEdgeType::LeftJoin => EdgeType::LeftJoin,
             LogicalEdgeType::RightJoin => EdgeType::RightJoin,
+            LogicalEdgeType::Partitioned => EdgeType::Partitioned,
         }
     }
 }

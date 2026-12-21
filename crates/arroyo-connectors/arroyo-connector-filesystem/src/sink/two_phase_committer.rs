@@ -11,10 +11,8 @@ use arroyo_state::tables::global_keyed_map::GlobalKeyedView;
 use arroyo_types::{Data, TaskInfo, Watermark};
 use async_trait::async_trait;
 use bincode::config;
-use datafusion::physical_expr::PhysicalExpr;
 use prost::Message;
 use std::fmt::Debug;
-use std::sync::Arc;
 use std::{collections::HashMap, time::SystemTime};
 use tracing::debug;
 
@@ -51,7 +49,6 @@ pub trait TwoPhaseCommitter: Send + 'static {
         data_recovery: Vec<Self::DataRecovery>,
     ) -> DataflowResult<()>;
     async fn insert_batch(&mut self, batch: RecordBatch) -> DataflowResult<()>;
-    fn partition_exprs(&self) -> Option<Vec<Arc<dyn PhysicalExpr>>>;
     async fn insert_partitioned(&mut self, batch: PartitionedBatch) -> DataflowResult<()>;
     // TODO: figure out how to have the relevant vectors be of pointers across async boundaries.
     async fn commit(
@@ -199,10 +196,6 @@ impl<TPC: TwoPhaseCommitter> ArrowOperator for TwoPhaseCommitterOperator<TPC> {
         _: &mut dyn Collector,
     ) -> DataflowResult<()> {
         self.committer.insert_batch(batch).await
-    }
-
-    fn fallback_partition_exprs(&self) -> Option<Vec<Arc<dyn PhysicalExpr>>> {
-        self.committer.partition_exprs()
     }
 
     async fn process_partitioned(
