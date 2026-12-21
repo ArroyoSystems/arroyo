@@ -217,6 +217,9 @@ pub enum ImpulseSpec {
     EventsPerSecond(f32),
 }
 
+/// The sink for queries without one, which previews also put in place of (or next to) every
+/// other sink. Previews keep the replaced sink's incoming edges, so a default sink must
+/// implement `process_partitioned` to stand in for a partitioned sink.
 pub fn default_sink(compiler_config: &PipelineCompilerConfigs) -> api::ConnectorOp {
     match &compiler_config.default_sink {
         DefaultSink::Preview => api::ConnectorOp {
