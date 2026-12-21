@@ -173,32 +173,6 @@ impl FromOpts for MultipartConfig {
     }
 }
 
-/// Enable / disable hash‑shuffle on partition keys.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, Default)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
-pub struct PartitionShuffle {
-    /// If enabled, shuffle by partition keys to reduce the number of files;
-    /// may cause backlog on skewed data.
-    #[schemars(
-        title = "Enable partition shuffling",
-        description = "If enabled, we will shuffle by the partition keys, which can \
-                       reduce the number of files a sink produces; however this may \
-                       cause backlog if data is skewed"
-    )]
-    #[serde(default)]
-    pub enabled: bool,
-}
-
-impl FromOpts for PartitionShuffle {
-    fn from_opts(opts: &mut ConnectorOptions) -> Result<Self, DataFusionError> {
-        Ok(Self {
-            enabled: opts
-                .pull_opt_bool("shuffle_by_partition.enabled")?
-                .unwrap_or_default(),
-        })
-    }
-}
-
 /// Data‑layout partitioning for sinks.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, Default)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
@@ -217,13 +191,6 @@ pub struct PartitioningConfig {
     )]
     #[serde(default)]
     pub fields: Vec<String>,
-
-    /// Partition shuffle settings (see [`PartitionShuffle`]).
-    #[schemars(
-        title = "Partition shuffle settings",
-        description = "Advanced tuning for hash shuffling of partition keys"
-    )]
-    pub shuffle_by_partition: PartitionShuffle,
 }
 
 impl PartitioningConfig {
@@ -323,7 +290,6 @@ impl FromOpts for PartitioningConfig {
         Ok(Self {
             time_pattern: opts.pull_opt_str("partitioning.time_pattern")?,
             fields,
-            shuffle_by_partition: opts.pull_struct()?,
         })
     }
 }
@@ -883,14 +849,6 @@ pub struct IcebergPartitioning {
     )]
     #[serde(default)]
     pub fields: Vec<IcebergPartitioningField>,
-
-    /// Partition shuffle settings (see [`PartitionShuffle`]).
-    #[schemars(
-        title = "Partition shuffle settings",
-        description = "Advanced tuning for hash shuffling of partition keys"
-    )]
-    #[serde(default)]
-    pub shuffle_by_partition: PartitionShuffle,
 }
 
 impl FromOpts for IcebergPartitioning {
@@ -905,10 +863,7 @@ impl FromOpts for IcebergPartitioning {
             fields.push(f.try_into()?);
         }
 
-        Ok(Self {
-            fields,
-            shuffle_by_partition: opts.pull_struct()?,
-        })
+        Ok(Self { fields })
     }
 }
 
