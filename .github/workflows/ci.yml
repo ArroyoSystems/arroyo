@@ -27,6 +27,8 @@ jobs:
           working-directory: webui
           runtime: node@22
           cache: true
+          # caches are ~150MB per job, and count towards the repo-wide limit shared with the Rust cache
+          save-cache: ${{ github.ref == 'refs/heads/master' }}
           require-lockfile: true
       - name: Run prettier
         working-directory: webui
@@ -60,6 +62,7 @@ jobs:
           working-directory: webui
           runtime: node@22
           cache: true
+          save-cache: ${{ github.ref == 'refs/heads/master' }}
           require-lockfile: true
       - name: Install OpenAPI Generator
         run: |
@@ -174,6 +177,7 @@ jobs:
           working-directory: webui
           runtime: node@22
           cache: true
+          save-cache: ${{ github.ref == 'refs/heads/master' }}
           require-lockfile: true
       - name: Build console
         working-directory: webui
