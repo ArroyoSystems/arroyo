@@ -381,3 +381,37 @@ impl IntoResponse for HttpError {
     )
 )]
 pub struct ApiDoc;
+
+#[cfg(test)]
+mod tests {
+    use super::ApiDoc;
+    use serde_json::Value;
+    use std::{env, fs};
+    use utoipa::OpenApi;
+
+    /// The client in arroyo-openapi is generated from a checked-in copy of the API spec. After
+    /// changing the API, run `pnpm openapi` in webui to update the spec and the console's types,
+    /// or run this test with UPDATE_API_SPEC=1 to update just the spec.
+    #[test]
+    fn api_spec_is_up_to_date() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../arroyo-openapi/api-spec.json"
+        );
+        let expected = ApiDoc::openapi().to_pretty_json().unwrap() + "\n";
+
+        if env::var_os("UPDATE_API_SPEC").is_some() {
+            fs::write(path, expected).unwrap();
+            return;
+        }
+
+        let checked_in = fs::read_to_string(path).unwrap();
+        // compare parsed values, as key order can depend on which serde_json features are enabled
+        assert!(
+            serde_json::from_str::<Value>(&checked_in).unwrap()
+                == serde_json::from_str::<Value>(&expected).unwrap(),
+            "crates/arroyo-openapi/api-spec.json is out of date; to update it, run \
+             `UPDATE_API_SPEC=1 cargo test -p arroyo-api --lib api_spec_is_up_to_date`"
+        );
+    }
+}

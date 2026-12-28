@@ -1,15 +1,16 @@
-use arroyo_api::ApiDoc;
 use progenitor::{GenerationSettings, InterfaceStyle};
 use std::path::PathBuf;
 use std::{env, fs};
-use utoipa::OpenApi;
+
+// The spec is checked in, rather than generated here from arroyo_api::ApiDoc, because depending on
+// arroyo-api from a build script makes cargo compile it and all of its dependencies (including
+// DataFusion) an extra time. A test in arroyo-api checks that the spec is up to date.
+const API_SPEC: &str = "api-spec.json";
 
 fn main() {
-    // Generate the OpenAPI spec
-    let api_spec = "../../target/api-spec.json";
+    println!("cargo:rerun-if-changed={API_SPEC}");
 
-    let doc = ApiDoc::openapi().to_pretty_json().unwrap();
-    fs::write(api_spec, &doc).unwrap();
+    let doc = fs::read_to_string(API_SPEC).unwrap();
 
     let spec = serde_json::from_str(&doc).unwrap();
     let mut settings = GenerationSettings::new();

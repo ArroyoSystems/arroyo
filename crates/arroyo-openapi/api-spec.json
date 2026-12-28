@@ -1,0 +1,3358 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "Arroyo REST API",
+    "description": "",
+    "license": {
+      "name": "MIT OR Apache-2.0"
+    },
+    "version": "1.0.0"
+  },
+  "servers": [
+    {
+      "url": "/api/"
+    }
+  ],
+  "paths": {
+    "/v1/configs": {
+      "get": {
+        "tags": [
+          "configs"
+        ],
+        "summary": "Controller configuration endpoint",
+        "operationId": "get_configs",
+        "responses": {
+          "200": {
+            "description": "Controller configuration",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/connection_profiles": {
+      "get": {
+        "tags": [
+          "connection_profiles"
+        ],
+        "summary": "List all connection profiles",
+        "operationId": "get_connection_profiles",
+        "responses": {
+          "200": {
+            "description": "Got connections collection",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectionProfileCollection"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "connection_profiles"
+        ],
+        "summary": "Create connection profile",
+        "operationId": "create_connection_profile",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConnectionProfilePost"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Created connection profile",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectionProfile"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/connection_profiles/test": {
+      "post": {
+        "tags": [
+          "connection_profiles"
+        ],
+        "summary": "Test connection profile",
+        "operationId": "test_connection_profile",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConnectionProfilePost"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Result of testing connection profile",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TestSourceMessage"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/connection_profiles/{id}": {
+      "delete": {
+        "tags": [
+          "connection_profiles"
+        ],
+        "summary": "Delete a Connection Profile",
+        "operationId": "delete_connection_profile",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Connection Profile id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Deleted connection profile"
+          }
+        }
+      }
+    },
+    "/v1/connection_profiles/{id}/autocomplete": {
+      "get": {
+        "tags": [
+          "connection_profiles"
+        ],
+        "summary": "Get autocomplete suggestions for a connection profile",
+        "operationId": "get_connection_profile_autocomplete",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Connection Profile id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Autocomplete suggestions for connection profile",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectionAutocompleteResp"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/connection_tables": {
+      "get": {
+        "tags": [
+          "connection_tables"
+        ],
+        "summary": "List all connection tables",
+        "operationId": "get_connection_tables",
+        "parameters": [
+          {
+            "name": "starting_after",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "nullable": true
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "nullable": true,
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Got connection table collection",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectionTableCollection"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "connection_tables"
+        ],
+        "summary": "Create a new connection table",
+        "operationId": "create_connection_table",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConnectionTablePost"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Created connection table",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectionTable"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/connection_tables/schemas/test": {
+      "post": {
+        "tags": [
+          "connection_tables"
+        ],
+        "summary": "Test a Connection Schema",
+        "operationId": "test_schema",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConnectionSchema"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Schema is valid"
+          }
+        }
+      }
+    },
+    "/v1/connection_tables/test": {
+      "post": {
+        "tags": [
+          "connection_tables"
+        ],
+        "summary": "Test a Connection Table",
+        "operationId": "test_connection_table",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConnectionTablePost"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Job output as 'text/event-stream'"
+          }
+        }
+      }
+    },
+    "/v1/connection_tables/{id}": {
+      "delete": {
+        "tags": [
+          "connection_tables"
+        ],
+        "summary": "Delete a Connection Table",
+        "operationId": "delete_connection_table",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Connection Table id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Deleted connection table"
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "connection_tables"
+        ],
+        "summary": "Update a connection table by creating a new version.",
+        "operationId": "patch_connection_table",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Connection Table id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConnectionTablePatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated connection table",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectionTable"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid connection table update",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResp"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Connection table not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResp"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Connection table was updated concurrently",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResp"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/connectors": {
+      "get": {
+        "tags": [
+          "connectors"
+        ],
+        "summary": "List all connectors",
+        "operationId": "get_connectors",
+        "responses": {
+          "200": {
+            "description": "Got connectors collection",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectorCollection"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/jobs": {
+      "get": {
+        "tags": [
+          "jobs"
+        ],
+        "summary": "Get all jobs",
+        "operationId": "get_jobs",
+        "responses": {
+          "200": {
+            "description": "Get all jobs",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobCollection"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/ping": {
+      "get": {
+        "tags": [
+          "ping"
+        ],
+        "summary": "Ping endpoint",
+        "operationId": "ping",
+        "responses": {
+          "200": {
+            "description": "Ping endpoint"
+          }
+        }
+      }
+    },
+    "/v1/pipelines": {
+      "get": {
+        "tags": [
+          "pipelines"
+        ],
+        "summary": "List all pipelines",
+        "operationId": "get_pipelines",
+        "parameters": [
+          {
+            "name": "starting_after",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "nullable": true
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "nullable": true,
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Got pipelines collection",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PipelineCollection"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "pipelines"
+        ],
+        "summary": "Create a new pipeline",
+        "description": "The API will create a single job for the pipeline. The server generates\na fresh id for the pipeline; if the caller wants to supply its own\nstable id, use `PUT /pipelines/{id}` instead.",
+        "operationId": "create_pipeline",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PipelinePost"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Created pipeline and job",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Pipeline"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResp"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/pipelines/preview": {
+      "post": {
+        "tags": [
+          "pipelines"
+        ],
+        "summary": "Create a new preview pipeline",
+        "operationId": "create_preview_pipeline",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PreviewPost"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Created pipeline and job",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Pipeline"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResp"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/pipelines/validate_query": {
+      "post": {
+        "tags": [
+          "pipelines"
+        ],
+        "summary": "Validate a query and return pipeline graph",
+        "operationId": "validate_query",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ValidateQueryPost"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Validated query",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueryValidationResult"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/pipelines/{id}": {
+      "get": {
+        "tags": [
+          "pipelines"
+        ],
+        "summary": "Get a single pipeline",
+        "operationId": "get_pipeline",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Pipeline id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Got pipeline",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Pipeline"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "pipelines"
+        ],
+        "summary": "Create a new pipeline at a caller-supplied id",
+        "description": "The API will create a single job for the pipeline, using the\nsupplied `id`. Useful when an upstream system wants to address\nthe pipeline by an id it already manages.\n\nThe endpoint is currently create-only: PUTing twice with the same id\nreturns a 400 (duplicate-violation) rather than upserting.",
+        "operationId": "put_pipeline",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Caller-supplied pipeline id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PipelinePost"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Created pipeline and job",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Pipeline"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResp"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "pipelines"
+        ],
+        "summary": "Delete a pipeline",
+        "operationId": "delete_pipeline",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Pipeline id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Deleted pipeline"
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "pipelines"
+        ],
+        "summary": "Update a pipeline",
+        "operationId": "patch_pipeline",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Pipeline id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PipelinePatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated pipeline",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Pipeline"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/pipelines/{id}/jobs": {
+      "get": {
+        "tags": [
+          "pipelines"
+        ],
+        "summary": "List a pipeline's jobs",
+        "operationId": "get_pipeline_jobs",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Pipeline id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Got jobs collection",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobCollection"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/pipelines/{id}/restart": {
+      "post": {
+        "tags": [
+          "pipelines"
+        ],
+        "summary": "Restart a pipeline",
+        "operationId": "restart_pipeline",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Pipeline id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PipelineRestart"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated pipeline",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Pipeline"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/pipelines/{pipeline_id}/jobs/{job_id}/checkpoints": {
+      "get": {
+        "tags": [
+          "jobs"
+        ],
+        "summary": "List a job's checkpoints",
+        "operationId": "get_job_checkpoints",
+        "parameters": [
+          {
+            "name": "pipeline_id",
+            "in": "path",
+            "description": "Pipeline id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "job_id",
+            "in": "path",
+            "description": "Job id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Got job's checkpoints",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CheckpointCollection"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/pipelines/{pipeline_id}/jobs/{job_id}/checkpoints/{epoch}/operator_checkpoint_groups": {
+      "get": {
+        "tags": [
+          "jobs"
+        ],
+        "summary": "Get a checkpoint's details",
+        "operationId": "get_checkpoint_details",
+        "parameters": [
+          {
+            "name": "pipeline_id",
+            "in": "path",
+            "description": "Pipeline id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "job_id",
+            "in": "path",
+            "description": "Job id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "epoch",
+            "in": "path",
+            "description": "Epoch",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Got checkpoint's details",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperatorCheckpointGroupCollection"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/pipelines/{pipeline_id}/jobs/{job_id}/errors": {
+      "get": {
+        "tags": [
+          "jobs"
+        ],
+        "summary": "List a job's error messages",
+        "operationId": "get_job_errors",
+        "parameters": [
+          {
+            "name": "pipeline_id",
+            "in": "path",
+            "description": "Pipeline id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "job_id",
+            "in": "path",
+            "description": "Job id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "starting_after",
+            "in": "query",
+            "description": "Starting after",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "nullable": true
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Limit",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "nullable": true,
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Got job's error messages",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobLogMessageCollection"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/pipelines/{pipeline_id}/jobs/{job_id}/operator_metric_groups": {
+      "get": {
+        "tags": [
+          "jobs"
+        ],
+        "summary": "Get a job's metrics",
+        "operationId": "get_operator_metric_groups",
+        "parameters": [
+          {
+            "name": "pipeline_id",
+            "in": "path",
+            "description": "Pipeline id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "job_id",
+            "in": "path",
+            "description": "Job id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Got metric groups",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperatorMetricGroupCollection"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/pipelines/{pipeline_id}/jobs/{job_id}/output": {
+      "get": {
+        "tags": [
+          "jobs"
+        ],
+        "summary": "Subscribe to a job's output",
+        "operationId": "get_job_output",
+        "parameters": [
+          {
+            "name": "pipeline_id",
+            "in": "path",
+            "description": "Pipeline id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "job_id",
+            "in": "path",
+            "description": "Job id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Job output as 'text/event-stream'"
+          }
+        }
+      }
+    },
+    "/v1/udfs": {
+      "get": {
+        "tags": [
+          "udfs"
+        ],
+        "summary": "Get Global UDFs",
+        "operationId": "get_udfs",
+        "responses": {
+          "200": {
+            "description": "List of UDFs",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GlobalUdfCollection"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "udfs"
+        ],
+        "summary": "Create a global UDF",
+        "operationId": "create_udf",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UdfPost"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Created UDF",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Udf"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/udfs/validate": {
+      "post": {
+        "tags": [
+          "udfs"
+        ],
+        "summary": "Validate UDFs",
+        "operationId": "validate_udf",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ValidateUdfPost"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Validated query",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UdfValidationResult"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/udfs/{id}": {
+      "delete": {
+        "tags": [
+          "udfs"
+        ],
+        "summary": "Delete UDF",
+        "operationId": "delete_udf",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "UDF id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Deleted UDF"
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "AvroFormat": {
+        "type": "object",
+        "properties": {
+          "confluent_schema_registry": {
+            "type": "boolean"
+          },
+          "into_unstructured_json": {
+            "type": "boolean"
+          },
+          "raw_datums": {
+            "type": "boolean"
+          },
+          "reader_schema": {
+            "type": "string",
+            "readOnly": true
+          },
+          "schema_id": {
+            "type": "integer",
+            "format": "int32",
+            "readOnly": true,
+            "nullable": true,
+            "minimum": 0
+          }
+        }
+      },
+      "BadData": {
+        "oneOf": [
+          {
+            "type": "object",
+            "title": "Fail",
+            "required": [
+              "behavior"
+            ],
+            "properties": {
+              "behavior": {
+                "type": "string",
+                "enum": [
+                  "fail"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "title": "Drop",
+            "required": [
+              "behavior"
+            ],
+            "properties": {
+              "behavior": {
+                "type": "string",
+                "enum": [
+                  "drop"
+                ]
+              }
+            }
+          }
+        ],
+        "discriminator": {
+          "propertyName": "behavior"
+        }
+      },
+      "Checkpoint": {
+        "type": "object",
+        "required": [
+          "epoch",
+          "backend",
+          "checkpoint_type",
+          "start_time",
+          "events"
+        ],
+        "properties": {
+          "backend": {
+            "type": "string"
+          },
+          "checkpoint_type": {
+            "$ref": "#/components/schemas/CheckpointType"
+          },
+          "epoch": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "events": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CheckpointEventSpan"
+            }
+          },
+          "finish_time": {
+            "type": "integer",
+            "format": "int64",
+            "nullable": true,
+            "minimum": 0
+          },
+          "start_time": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "CheckpointCollection": {
+        "type": "object",
+        "required": [
+          "data"
+        ],
+        "properties": {
+          "data": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Checkpoint"
+            }
+          }
+        }
+      },
+      "CheckpointEventSpan": {
+        "type": "object",
+        "required": [
+          "start_time",
+          "finish_time",
+          "event",
+          "description"
+        ],
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "event": {
+            "type": "string"
+          },
+          "finish_time": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "start_time": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "CheckpointType": {
+        "type": "string",
+        "enum": [
+          "scheduled",
+          "stopping"
+        ]
+      },
+      "ConnectionAutocompleteResp": {
+        "type": "object",
+        "required": [
+          "values"
+        ],
+        "properties": {
+          "values": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      },
+      "ConnectionProfile": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "connector",
+          "config",
+          "description"
+        ],
+        "properties": {
+          "config": {},
+          "connector": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      },
+      "ConnectionProfileCollection": {
+        "type": "object",
+        "required": [
+          "data"
+        ],
+        "properties": {
+          "data": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ConnectionProfile"
+            }
+          }
+        }
+      },
+      "ConnectionProfilePost": {
+        "type": "object",
+        "required": [
+          "name",
+          "connector",
+          "config"
+        ],
+        "properties": {
+          "config": {},
+          "connector": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      },
+      "ConnectionSchema": {
+        "type": "object",
+        "properties": {
+          "bad_data": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/BadData"
+              }
+            ],
+            "nullable": true
+          },
+          "definition": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SchemaDefinition"
+              }
+            ],
+            "nullable": true
+          },
+          "fields": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SourceField"
+            }
+          },
+          "format": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Format"
+              }
+            ],
+            "nullable": true
+          },
+          "framing": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Framing"
+              }
+            ],
+            "nullable": true
+          },
+          "inferred": {
+            "type": "boolean",
+            "nullable": true
+          },
+          "primary_keys": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "uniqueItems": true
+          }
+        }
+      },
+      "ConnectionTable": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "version",
+          "latest",
+          "created_at",
+          "connector",
+          "table_type",
+          "config",
+          "schema",
+          "consumers"
+        ],
+        "properties": {
+          "config": {},
+          "connection_profile": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/ConnectionProfile"
+              }
+            ],
+            "nullable": true
+          },
+          "connector": {
+            "type": "string"
+          },
+          "consumers": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "created_at": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "id": {
+            "type": "string"
+          },
+          "latest": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "name": {
+            "type": "string"
+          },
+          "schema": {
+            "$ref": "#/components/schemas/ConnectionSchema"
+          },
+          "table_type": {
+            "$ref": "#/components/schemas/ConnectionType"
+          },
+          "version": {
+            "type": "integer",
+            "format": "int32"
+          }
+        }
+      },
+      "ConnectionTableCollection": {
+        "type": "object",
+        "required": [
+          "data",
+          "hasMore"
+        ],
+        "properties": {
+          "data": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ConnectionTable"
+            }
+          },
+          "hasMore": {
+            "type": "boolean"
+          }
+        }
+      },
+      "ConnectionTablePatch": {
+        "type": "object",
+        "properties": {
+          "config": {
+            "nullable": true
+          }
+        },
+        "additionalProperties": false
+      },
+      "ConnectionTablePost": {
+        "type": "object",
+        "required": [
+          "name",
+          "connector",
+          "config"
+        ],
+        "properties": {
+          "config": {},
+          "connection_profile_id": {
+            "type": "string",
+            "nullable": true
+          },
+          "connector": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "schema": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/ConnectionSchema"
+              }
+            ],
+            "nullable": true
+          }
+        }
+      },
+      "ConnectionType": {
+        "type": "string",
+        "enum": [
+          "source",
+          "sink",
+          "lookup"
+        ]
+      },
+      "Connector": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "icon",
+          "description",
+          "table_config",
+          "enabled",
+          "source",
+          "sink",
+          "custom_schemas",
+          "testing",
+          "hidden"
+        ],
+        "properties": {
+          "connection_config": {
+            "type": "string",
+            "nullable": true
+          },
+          "custom_schemas": {
+            "type": "boolean"
+          },
+          "description": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "hidden": {
+            "type": "boolean"
+          },
+          "icon": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "sink": {
+            "type": "boolean"
+          },
+          "source": {
+            "type": "boolean"
+          },
+          "table_config": {
+            "type": "string"
+          },
+          "testing": {
+            "type": "boolean"
+          }
+        }
+      },
+      "ConnectorCollection": {
+        "type": "object",
+        "required": [
+          "data"
+        ],
+        "properties": {
+          "data": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Connector"
+            }
+          }
+        }
+      },
+      "DecimalEncoding": {
+        "type": "string",
+        "enum": [
+          "number",
+          "string",
+          "bytes"
+        ]
+      },
+      "DecimalField": {
+        "type": "object",
+        "required": [
+          "precision",
+          "scale"
+        ],
+        "properties": {
+          "precision": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "scale": {
+            "type": "integer",
+            "format": "int32"
+          }
+        }
+      },
+      "ErrorDomain": {
+        "type": "string",
+        "enum": [
+          "user",
+          "external",
+          "internal"
+        ]
+      },
+      "ErrorResp": {
+        "type": "object",
+        "required": [
+          "error"
+        ],
+        "properties": {
+          "error": {
+            "type": "string"
+          }
+        }
+      },
+      "FailureReason": {
+        "type": "object",
+        "required": [
+          "error",
+          "domain"
+        ],
+        "properties": {
+          "domain": {
+            "$ref": "#/components/schemas/ErrorDomain"
+          },
+          "error": {
+            "type": "string"
+          }
+        }
+      },
+      "FieldType": {
+        "oneOf": [
+          {
+            "type": "object",
+            "title": "Int32",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "int32"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "title": "Int64",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "int64"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "title": "UInt32",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "uint32"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "title": "UInt64",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "uint64"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "title": "Float32",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "float32"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "title": "Float64",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "float64"
+                ]
+              }
+            }
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/DecimalField"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "decimal128"
+                    ]
+                  }
+                }
+              }
+            ],
+            "title": "Decimal128"
+          },
+          {
+            "type": "object",
+            "title": "Bool",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "bool"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "title": "String",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "string"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "title": "Bytes",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "bytes"
+                ]
+              }
+            }
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/TimestampField"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "timestamp"
+                    ]
+                  }
+                }
+              }
+            ],
+            "title": "Timestamp"
+          },
+          {
+            "type": "object",
+            "title": "Json",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "json"
+                ]
+              }
+            }
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/StructField"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "struct"
+                    ]
+                  }
+                }
+              }
+            ],
+            "title": "Struct"
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/ListField"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "list"
+                    ]
+                  }
+                }
+              }
+            ],
+            "title": "List"
+          }
+        ],
+        "discriminator": {
+          "propertyName": "type"
+        }
+      },
+      "Format": {
+        "oneOf": [
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/JsonFormat"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "json"
+                    ]
+                  }
+                }
+              }
+            ],
+            "title": "Json"
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/AvroFormat"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "avro"
+                    ]
+                  }
+                }
+              }
+            ],
+            "title": "Avro"
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/ProtobufFormat"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "protobuf"
+                    ]
+                  }
+                }
+              }
+            ],
+            "title": "Protobuf"
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/ParquetFormat"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "parquet"
+                    ]
+                  }
+                }
+              }
+            ],
+            "title": "Parquet"
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/RawStringFormat"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "raw_string"
+                    ]
+                  }
+                }
+              }
+            ],
+            "title": "RawString"
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/RawBytesFormat"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "raw_bytes"
+                    ]
+                  }
+                }
+              }
+            ],
+            "title": "RawBytes"
+          }
+        ],
+        "discriminator": {
+          "propertyName": "type"
+        }
+      },
+      "Framing": {
+        "oneOf": [
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/NewlineDelimitedFraming"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "method"
+                ],
+                "properties": {
+                  "method": {
+                    "type": "string",
+                    "enum": [
+                      "newline"
+                    ]
+                  }
+                }
+              }
+            ],
+            "title": "Newline"
+          }
+        ],
+        "discriminator": {
+          "propertyName": "method"
+        }
+      },
+      "GlobalUdf": {
+        "type": "object",
+        "required": [
+          "id",
+          "prefix",
+          "name",
+          "language",
+          "created_at",
+          "updated_at",
+          "definition"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "definition": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string",
+            "nullable": true
+          },
+          "dylib_url": {
+            "type": "string",
+            "nullable": true
+          },
+          "id": {
+            "type": "string"
+          },
+          "language": {
+            "$ref": "#/components/schemas/UdfLanguage"
+          },
+          "name": {
+            "type": "string"
+          },
+          "prefix": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "GlobalUdfCollection": {
+        "type": "object",
+        "required": [
+          "data"
+        ],
+        "properties": {
+          "data": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GlobalUdf"
+            }
+          }
+        }
+      },
+      "Job": {
+        "type": "object",
+        "required": [
+          "id",
+          "pipeline_id",
+          "running_desired",
+          "state",
+          "run_id",
+          "created_at",
+          "scheduler_config",
+          "pipeline_config",
+          "env_vars"
+        ],
+        "properties": {
+          "checkpoint_stop_complete": {
+            "type": "boolean",
+            "description": "The current run is stopped after a completed checkpoint-stop, including any required\nexternal commits. False also covers completion the controller could not confirm."
+          },
+          "created_at": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "env_vars": {
+            "description": "Per-job environment variables forwarded to workers."
+          },
+          "failure_reason": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/FailureReason"
+              }
+            ],
+            "nullable": true
+          },
+          "finish_time": {
+            "type": "integer",
+            "format": "int64",
+            "nullable": true,
+            "minimum": 0
+          },
+          "id": {
+            "type": "string"
+          },
+          "pipeline_config": {
+            "description": "Per-job pipeline configuration overlay (see `PipelinePost`).\nAn empty object means \"no overrides, use the global pipeline\nconfig unchanged\"."
+          },
+          "pipeline_id": {
+            "type": "string",
+            "description": "The `pub_id` of the pipeline this job belongs to."
+          },
+          "run_id": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "running_desired": {
+            "type": "boolean"
+          },
+          "scheduler_config": {
+            "description": "Per-job scheduler configuration overlay (see `PipelinePost`).\nAn empty object means \"no overrides, use the controller's\nglobal scheduler config unchanged\"."
+          },
+          "start_time": {
+            "type": "integer",
+            "format": "int64",
+            "nullable": true,
+            "minimum": 0
+          },
+          "state": {
+            "type": "string"
+          },
+          "tasks": {
+            "type": "integer",
+            "format": "int64",
+            "nullable": true,
+            "minimum": 0
+          }
+        }
+      },
+      "JobCollection": {
+        "type": "object",
+        "required": [
+          "data"
+        ],
+        "properties": {
+          "data": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Job"
+            }
+          }
+        }
+      },
+      "JobLogLevel": {
+        "type": "string",
+        "enum": [
+          "info",
+          "warn",
+          "error"
+        ]
+      },
+      "JobLogMessage": {
+        "type": "object",
+        "required": [
+          "id",
+          "created_at",
+          "level",
+          "message",
+          "details"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "details": {
+            "type": "string"
+          },
+          "error_domain": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/ErrorDomain"
+              }
+            ],
+            "nullable": true
+          },
+          "id": {
+            "type": "string"
+          },
+          "level": {
+            "$ref": "#/components/schemas/JobLogLevel"
+          },
+          "message": {
+            "type": "string"
+          },
+          "operator_id": {
+            "type": "string",
+            "nullable": true
+          },
+          "task_index": {
+            "type": "integer",
+            "format": "int64",
+            "nullable": true,
+            "minimum": 0
+          }
+        }
+      },
+      "JobLogMessageCollection": {
+        "type": "object",
+        "required": [
+          "data",
+          "hasMore"
+        ],
+        "properties": {
+          "data": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/JobLogMessage"
+            }
+          },
+          "hasMore": {
+            "type": "boolean"
+          }
+        }
+      },
+      "JsonCompression": {
+        "type": "string",
+        "enum": [
+          "uncompressed",
+          "gzip"
+        ]
+      },
+      "JsonFormat": {
+        "type": "object",
+        "properties": {
+          "compression": {
+            "$ref": "#/components/schemas/JsonCompression"
+          },
+          "confluent_schema_registry": {
+            "type": "boolean"
+          },
+          "debezium": {
+            "type": "boolean"
+          },
+          "decimal_encoding": {
+            "$ref": "#/components/schemas/DecimalEncoding"
+          },
+          "include_schema": {
+            "type": "boolean"
+          },
+          "schema_id": {
+            "type": "integer",
+            "format": "int32",
+            "nullable": true,
+            "minimum": 0
+          },
+          "timestamp_format": {
+            "$ref": "#/components/schemas/TimestampFormat"
+          },
+          "unstructured": {
+            "type": "boolean"
+          }
+        }
+      },
+      "ListField": {
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "$ref": "#/components/schemas/ListFieldItem"
+          }
+        }
+      },
+      "ListFieldItem": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/FieldType"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "required": {
+                "type": "boolean"
+              },
+              "sql_name": {
+                "type": "string",
+                "readOnly": true,
+                "nullable": true
+              }
+            }
+          }
+        ]
+      },
+      "Metric": {
+        "type": "object",
+        "required": [
+          "time",
+          "value"
+        ],
+        "properties": {
+          "time": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "value": {
+            "type": "number",
+            "format": "double"
+          }
+        }
+      },
+      "MetricGroup": {
+        "type": "object",
+        "required": [
+          "name",
+          "subtasks"
+        ],
+        "properties": {
+          "name": {
+            "$ref": "#/components/schemas/MetricName"
+          },
+          "subtasks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SubtaskMetrics"
+            }
+          }
+        }
+      },
+      "MetricName": {
+        "type": "string",
+        "enum": [
+          "bytes_recv",
+          "bytes_sent",
+          "messages_recv",
+          "messages_sent",
+          "backpressure",
+          "tx_queue_size",
+          "tx_queue_rem"
+        ]
+      },
+      "NewlineDelimitedFraming": {
+        "type": "object",
+        "properties": {
+          "max_line_length": {
+            "type": "integer",
+            "format": "int64",
+            "nullable": true,
+            "minimum": 0
+          }
+        }
+      },
+      "OperatorCheckpointGroup": {
+        "type": "object",
+        "required": [
+          "operator_id",
+          "bytes",
+          "subtasks"
+        ],
+        "properties": {
+          "bytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "finish_time": {
+            "type": "integer",
+            "format": "int64",
+            "nullable": true,
+            "minimum": 0
+          },
+          "operator_id": {
+            "type": "string"
+          },
+          "started_metadata_write": {
+            "type": "integer",
+            "format": "int64",
+            "nullable": true,
+            "minimum": 0
+          },
+          "subtasks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SubtaskCheckpointGroup"
+            }
+          }
+        }
+      },
+      "OperatorCheckpointGroupCollection": {
+        "type": "object",
+        "required": [
+          "data"
+        ],
+        "properties": {
+          "data": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OperatorCheckpointGroup"
+            }
+          }
+        }
+      },
+      "OperatorMetricGroup": {
+        "type": "object",
+        "required": [
+          "node_id",
+          "metric_groups"
+        ],
+        "properties": {
+          "metric_groups": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MetricGroup"
+            }
+          },
+          "node_id": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "OperatorMetricGroupCollection": {
+        "type": "object",
+        "required": [
+          "data"
+        ],
+        "properties": {
+          "data": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OperatorMetricGroup"
+            }
+          }
+        }
+      },
+      "OutputData": {
+        "type": "object",
+        "required": [
+          "operator_id",
+          "subtask_idx",
+          "timestamps",
+          "start_id",
+          "batch"
+        ],
+        "properties": {
+          "batch": {
+            "type": "string"
+          },
+          "operator_id": {
+            "type": "string"
+          },
+          "start_id": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "subtask_idx": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "timestamps": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          }
+        }
+      },
+      "PaginationQueryParams": {
+        "type": "object",
+        "properties": {
+          "limit": {
+            "type": "integer",
+            "format": "int32",
+            "nullable": true,
+            "minimum": 0
+          },
+          "starting_after": {
+            "type": "string",
+            "nullable": true
+          }
+        }
+      },
+      "ParquetCompression": {
+        "type": "string",
+        "enum": [
+          "uncompressed",
+          "snappy",
+          "gzip",
+          "zstd",
+          "lz4",
+          "lz4_raw"
+        ]
+      },
+      "ParquetFormat": {
+        "type": "object",
+        "properties": {
+          "compression": {
+            "$ref": "#/components/schemas/ParquetCompression"
+          },
+          "row_group_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "nullable": true,
+            "minimum": 0
+          }
+        }
+      },
+      "Pipeline": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "query",
+          "udfs",
+          "stop",
+          "created_at",
+          "action_text",
+          "action_in_progress",
+          "graph",
+          "preview",
+          "tags"
+        ],
+        "properties": {
+          "action": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/StopType"
+              }
+            ],
+            "nullable": true
+          },
+          "action_in_progress": {
+            "type": "boolean"
+          },
+          "action_text": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "graph": {
+            "$ref": "#/components/schemas/PipelineGraph"
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "preview": {
+            "type": "boolean"
+          },
+          "query": {
+            "type": "string"
+          },
+          "state_url": {
+            "type": "string",
+            "description": "Optional URL pointing to the state the pipeline was started from.",
+            "nullable": true
+          },
+          "stop": {
+            "$ref": "#/components/schemas/StopType"
+          },
+          "tags": {
+            "type": "object",
+            "description": "User-defined key/value tags associated with the pipeline.",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "udfs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Udf"
+            }
+          }
+        }
+      },
+      "PipelineCollection": {
+        "type": "object",
+        "required": [
+          "data",
+          "hasMore"
+        ],
+        "properties": {
+          "data": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Pipeline"
+            }
+          },
+          "hasMore": {
+            "type": "boolean"
+          }
+        }
+      },
+      "PipelineEdge": {
+        "type": "object",
+        "required": [
+          "src_id",
+          "dest_id",
+          "key_type",
+          "value_type",
+          "edge_type"
+        ],
+        "properties": {
+          "dest_id": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "edge_type": {
+            "type": "string"
+          },
+          "key_type": {
+            "type": "string"
+          },
+          "src_id": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "value_type": {
+            "type": "string"
+          }
+        }
+      },
+      "PipelineGraph": {
+        "type": "object",
+        "required": [
+          "nodes",
+          "edges"
+        ],
+        "properties": {
+          "edges": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PipelineEdge"
+            }
+          },
+          "nodes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PipelineNode"
+            }
+          }
+        }
+      },
+      "PipelineNode": {
+        "type": "object",
+        "required": [
+          "node_id",
+          "operator",
+          "description",
+          "parallelism"
+        ],
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "node_id": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "operator": {
+            "type": "string"
+          },
+          "parallelism": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "PipelinePatch": {
+        "type": "object",
+        "properties": {
+          "env_vars": {
+            "type": "object",
+            "description": "Per-job environment variables forwarded to workers.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "nullable": true
+          },
+          "parallelism": {
+            "type": "integer",
+            "format": "int64",
+            "nullable": true,
+            "minimum": 0
+          },
+          "pipeline_config": {
+            "description": "Per-job pipeline configuration overlay (see `PipelinePost`).\nSupplying this field replaces the job's existing overlay.",
+            "nullable": true
+          },
+          "scheduler_config": {
+            "description": "Per-job scheduler configuration overlay. The shape mirrors the\ncontroller's global scheduler config (e.g. the\n`kubernetes-scheduler.*` block) and is merged on top of it at\nscheduling time. An omitted field, `null`, or an empty object\nall mean \"use the controller's global scheduler config\nunchanged\".",
+            "nullable": true
+          },
+          "stop": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/StopType"
+              }
+            ],
+            "nullable": true
+          }
+        }
+      },
+      "PipelinePost": {
+        "type": "object",
+        "required": [
+          "name",
+          "query",
+          "parallelism"
+        ],
+        "properties": {
+          "env_vars": {
+            "type": "object",
+            "description": "Per-job environment variables forwarded to workers.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "nullable": true
+          },
+          "name": {
+            "type": "string"
+          },
+          "parallelism": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "pipeline_config": {
+            "description": "Per-job pipeline configuration overlay. The shape mirrors the\ncontroller's global `pipeline` config block and is merged on top\nof it when the job runs. An omitted field, `null`, or an empty\nobject all mean \"use the global pipeline config unchanged\".",
+            "nullable": true
+          },
+          "query": {
+            "type": "string"
+          },
+          "scheduler_config": {
+            "description": "Per-job scheduler configuration overlay. The shape mirrors the\ncontroller's global scheduler config (e.g. the\n`kubernetes-scheduler.*` block) and is merged on top of it at\nscheduling time. An omitted field, `null`, or an empty object\nall mean \"use the controller's global scheduler config\nunchanged\".",
+            "nullable": true
+          },
+          "state_url": {
+            "type": "string",
+            "nullable": true
+          },
+          "tags": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "nullable": true
+          },
+          "udfs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Udf"
+            },
+            "nullable": true
+          }
+        }
+      },
+      "PipelineRestart": {
+        "type": "object",
+        "properties": {
+          "force": {
+            "type": "boolean",
+            "nullable": true
+          },
+          "ignore_state": {
+            "type": "boolean",
+            "nullable": true
+          }
+        }
+      },
+      "PreviewPost": {
+        "type": "object",
+        "required": [
+          "query"
+        ],
+        "properties": {
+          "enable_sinks": {
+            "type": "boolean"
+          },
+          "query": {
+            "type": "string"
+          },
+          "udfs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Udf"
+            },
+            "nullable": true
+          }
+        }
+      },
+      "ProtobufFormat": {
+        "type": "object",
+        "properties": {
+          "compiled_schema": {
+            "type": "string",
+            "format": "binary",
+            "nullable": true
+          },
+          "confluent_schema_registry": {
+            "type": "boolean"
+          },
+          "into_unstructured_json": {
+            "type": "boolean"
+          },
+          "length_delimited": {
+            "type": "boolean"
+          },
+          "message_name": {
+            "type": "string",
+            "nullable": true
+          }
+        }
+      },
+      "QueryValidationResult": {
+        "type": "object",
+        "required": [
+          "errors"
+        ],
+        "properties": {
+          "errors": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SqlDiagnostic"
+            }
+          },
+          "graph": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/PipelineGraph"
+              }
+            ],
+            "nullable": true
+          }
+        }
+      },
+      "RawBytesFormat": {
+        "type": "object"
+      },
+      "RawStringFormat": {
+        "type": "object"
+      },
+      "SchemaDefinition": {
+        "oneOf": [
+          {
+            "type": "object",
+            "title": "JsonSchema",
+            "required": [
+              "schema",
+              "type"
+            ],
+            "properties": {
+              "schema": {
+                "type": "string"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "json_schema"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "title": "Protobuf",
+            "required": [
+              "schema",
+              "type"
+            ],
+            "properties": {
+              "dependencies": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                }
+              },
+              "schema": {
+                "type": "string"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "protobuf_schema"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "title": "Avro",
+            "required": [
+              "schema",
+              "type"
+            ],
+            "properties": {
+              "schema": {
+                "type": "string"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "avro_schema"
+                ]
+              }
+            }
+          }
+        ],
+        "discriminator": {
+          "propertyName": "type"
+        }
+      },
+      "SourceField": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/FieldType"
+          },
+          {
+            "type": "object",
+            "required": [
+              "name"
+            ],
+            "properties": {
+              "metadata_key": {
+                "type": "string",
+                "nullable": true
+              },
+              "name": {
+                "type": "string"
+              },
+              "required": {
+                "type": "boolean"
+              },
+              "sql_name": {
+                "type": "string",
+                "readOnly": true,
+                "nullable": true
+              }
+            }
+          }
+        ]
+      },
+      "SqlDiagnostic": {
+        "type": "object",
+        "required": [
+          "message"
+        ],
+        "properties": {
+          "message": {
+            "type": "string"
+          },
+          "span": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SqlSpan"
+              }
+            ],
+            "nullable": true
+          }
+        }
+      },
+      "SqlLocation": {
+        "type": "object",
+        "required": [
+          "line",
+          "column"
+        ],
+        "properties": {
+          "column": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "line": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "SqlSpan": {
+        "type": "object",
+        "required": [
+          "start",
+          "end"
+        ],
+        "properties": {
+          "end": {
+            "$ref": "#/components/schemas/SqlLocation"
+          },
+          "start": {
+            "$ref": "#/components/schemas/SqlLocation"
+          }
+        }
+      },
+      "StopType": {
+        "type": "string",
+        "enum": [
+          "none",
+          "checkpoint",
+          "graceful",
+          "immediate",
+          "force"
+        ]
+      },
+      "StructField": {
+        "type": "object",
+        "required": [
+          "fields"
+        ],
+        "properties": {
+          "fields": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SourceField"
+            }
+          }
+        }
+      },
+      "SubtaskCheckpointGroup": {
+        "type": "object",
+        "required": [
+          "index",
+          "bytes",
+          "event_spans"
+        ],
+        "properties": {
+          "bytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "event_spans": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CheckpointEventSpan"
+            }
+          },
+          "index": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "SubtaskMetrics": {
+        "type": "object",
+        "required": [
+          "index",
+          "metrics"
+        ],
+        "properties": {
+          "index": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "metrics": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Metric"
+            }
+          }
+        }
+      },
+      "TestSourceMessage": {
+        "type": "object",
+        "required": [
+          "error",
+          "done",
+          "message"
+        ],
+        "properties": {
+          "done": {
+            "type": "boolean"
+          },
+          "error": {
+            "type": "boolean"
+          },
+          "message": {
+            "type": "string"
+          }
+        }
+      },
+      "TimestampField": {
+        "type": "object",
+        "properties": {
+          "unit": {
+            "$ref": "#/components/schemas/TimestampUnit"
+          }
+        }
+      },
+      "TimestampFormat": {
+        "type": "string",
+        "enum": [
+          "rfc3339",
+          "unix_millis"
+        ]
+      },
+      "TimestampUnit": {
+        "type": "string",
+        "enum": [
+          "second",
+          "millisecond",
+          "microsecond",
+          "nanosecond"
+        ]
+      },
+      "Udf": {
+        "type": "object",
+        "required": [
+          "definition"
+        ],
+        "properties": {
+          "definition": {
+            "type": "string"
+          },
+          "language": {
+            "$ref": "#/components/schemas/UdfLanguage"
+          }
+        }
+      },
+      "UdfLanguage": {
+        "type": "string",
+        "enum": [
+          "python",
+          "rust"
+        ]
+      },
+      "UdfPost": {
+        "type": "object",
+        "required": [
+          "prefix",
+          "definition"
+        ],
+        "properties": {
+          "definition": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string",
+            "nullable": true
+          },
+          "language": {
+            "$ref": "#/components/schemas/UdfLanguage"
+          },
+          "prefix": {
+            "type": "string"
+          }
+        }
+      },
+      "UdfValidationResult": {
+        "type": "object",
+        "required": [
+          "errors"
+        ],
+        "properties": {
+          "errors": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "udf_name": {
+            "type": "string",
+            "nullable": true
+          }
+        }
+      },
+      "ValidateQueryPost": {
+        "type": "object",
+        "required": [
+          "query"
+        ],
+        "properties": {
+          "query": {
+            "type": "string"
+          },
+          "udfs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Udf"
+            },
+            "nullable": true
+          }
+        }
+      },
+      "ValidateUdfPost": {
+        "type": "object",
+        "required": [
+          "definition"
+        ],
+        "properties": {
+          "definition": {
+            "type": "string"
+          },
+          "language": {
+            "$ref": "#/components/schemas/UdfLanguage"
+          }
+        }
+      }
+    }
+  },
+  "tags": [
+    {
+      "name": "ping",
+      "description": "Ping endpoint"
+    },
+    {
+      "name": "configs",
+      "description": "Controller configuration endpoint"
+    },
+    {
+      "name": "connection_profiles",
+      "description": "Connection profiles management endpoints"
+    },
+    {
+      "name": "connection_tables",
+      "description": "Connection tables management endpoints"
+    },
+    {
+      "name": "pipelines",
+      "description": "Pipeline management endpoints"
+    },
+    {
+      "name": "jobs",
+      "description": "Job management endpoints"
+    },
+    {
+      "name": "connectors",
+      "description": "Connector management endpoints"
+    }
+  ]
+}
