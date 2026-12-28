@@ -73,8 +73,12 @@ impl WatermarkHolder {
                     (Watermark::Idle, Watermark::Idle) => Some(Watermark::Idle),
                 });
 
-        if let Some(Watermark::EventTime(t)) = self.cur_watermark {
-            self.last_present_watermark = Some(t);
+        if let Some(Watermark::EventTime(t)) = &mut self.cur_watermark {
+            // A resumed input can lag behind windows closed while it was idle.
+            if let Some(last) = self.last_present_watermark {
+                *t = (*t).max(last);
+            }
+            self.last_present_watermark = Some(*t);
         }
     }
 
@@ -768,6 +772,51 @@ mod tests {
         w.set(1, Watermark::Idle);
         w.set(2, Watermark::Idle);
         assert_eq!(w.watermark(), Some(Watermark::Idle));
+    }
+
+    #[test]
+    fn test_watermark_holder_idle_resume() {
+        use Watermark::{EventTime, Idle};
+
+        let t = |s| SystemTime::UNIX_EPOCH + Duration::from_secs(s);
+        let mut w = WatermarkHolder::new(vec![None, None]);
+        assert_eq!(w.set(0, EventTime(t(22))), Some(None));
+        assert_eq!(w.last_present_watermark(), None);
+
+        // Both inputs advance monotonically, but the resumed input is behind the other.
+        for (input, watermark, expected) in [
+            (1, EventTime(t(19)), t(19)),
+            (1, Idle, t(22)),
+            (0, EventTime(t(60)), t(60)),
+            (1, EventTime(t(20)), t(60)),
+            (0, EventTime(t(63)), t(60)),
+            (1, EventTime(t(62)), t(62)),
+            (1, EventTime(t(65)), t(63)),
+        ] {
+            assert_eq!(w.set(input, watermark), Some(Some(EventTime(expected))));
+            assert_eq!(w.watermark(), Some(EventTime(expected)));
+            assert_eq!(w.last_present_watermark(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn test_watermark_holder_resume_after_all_idle() {
+        use Watermark::{EventTime, Idle};
+
+        let t = |s| SystemTime::UNIX_EPOCH + Duration::from_secs(s);
+        let mut w = WatermarkHolder::new(vec![None, None]);
+        w.set(0, Idle);
+        assert_eq!(w.set(1, Idle), Some(Some(Idle)));
+        assert_eq!(w.last_present_watermark(), None);
+
+        w.set(0, EventTime(t(60)));
+        assert_eq!(w.set(0, Idle), Some(Some(Idle)));
+        assert_eq!(w.watermark(), Some(Idle));
+        assert_eq!(w.last_present_watermark(), Some(t(60)));
+
+        assert_eq!(w.set(1, EventTime(t(20))), Some(Some(EventTime(t(60)))));
+        assert_eq!(w.last_present_watermark(), Some(t(60)));
+        assert_eq!(w.set(1, EventTime(t(62))), Some(Some(EventTime(t(62)))));
     }
 
     #[tokio::test]
