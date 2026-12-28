@@ -10,7 +10,7 @@
     "preview": "vite preview",
     "format": "prettier --write src/ && eslint --fix --ext .js,.jsx,.ts,.tsx src",
     "check": "prettier --check src/ && eslint --ext .js,.jsx,.ts,.tsx src",
-    "openapi": "cargo build --package arroyo-openapi  && pnpm exec openapi-typescript $(pwd)/../target/api-spec.json --output $(pwd)/src/gen/api-types.ts"
+    "openapi": "UPDATE_API_SPEC=1 cargo test --package arroyo-api --lib api_spec_is_up_to_date && pnpm exec openapi-typescript $(pwd)/../crates/arroyo-openapi/api-spec.json --output $(pwd)/src/gen/api-types.ts"
   },
   "dependencies": {
     "@babel/core": "^7.26.10",

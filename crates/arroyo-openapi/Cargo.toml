@@ -14,6 +14,3 @@ prettyplease = "0.2"
 progenitor = { version = '0.11' }
 serde_json = { workspace = true }
 syn = { workspace = true }
-
-utoipa = {workspace = true}
-arroyo-api = { path = "../arroyo-api" }
