@@ -1,0 +1,59 @@
+# The CI jobs, and how they depend on each other:
+#
+#   console
+#   clippy             stopped if build fails
+#   build ──┬──> unit
+#           ├──> integ-postgres
+#           └──> integ-sqlite
+#
+# This is read from the commit that's being tested, by https://github.com/ArroyoSystems/arroyo-oss-ci,
+# which documents the settings.
+
+[jobs.console]
+run = "ci/console.sh"
+vcpu = 2
+memory_gib = 8
+disk_gb = 16
+timeout_minutes = 15
+
+# Doesn't wait for the build, because it can't use compiled binaries
+[jobs.clippy]
+run = "ci/clippy.sh"
+stop_if_fails = "build"
+vcpu = 8
+memory_gib = 24
+disk_gb = 40
+timeout_minutes = 60
+
+# Compiles everything, and uploads it for the jobs below
+[jobs.build]
+run = "ci/build.sh"
+vcpu = 8
+memory_gib = 24
+disk_gb = 40
+timeout_minutes = 60
+
+[jobs.unit]
+run = "ci/unit.sh"
+needs = ["build"]
+vcpu = 4
+memory_gib = 12
+disk_gb = 24
+timeout_minutes = 20
+
+# These compile a UDF, so they benefit from a large machine
+[jobs.integ-postgres]
+run = "ci/integ.sh postgres"
+needs = ["build"]
+vcpu = 8
+memory_gib = 24
+disk_gb = 40
+timeout_minutes = 20
+
+[jobs.integ-sqlite]
+run = "ci/integ.sh sqlite"
+needs = ["build"]
+vcpu = 8
+memory_gib = 24
+disk_gb = 40
+timeout_minutes = 20
