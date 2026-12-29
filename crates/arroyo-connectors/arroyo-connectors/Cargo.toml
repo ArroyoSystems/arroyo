@@ -5,11 +5,12 @@ edition = "2024"
 
 [features]
 default = ["blackhole", "filesystem", "impulse", "kafka", "nexmark", "polling-http", "preview", "single-file", "sse", "stdout", "webhook", "websocket"]
-all = ["blackhole", "confluent", "filesystem", "fluvio", "impulse", "kafka", "kinesis", "mqtt", "nats", "nexmark", "polling-http", "preview", "rabbitmq", "redis", "single-file", "sse", "stdout", "webhook", "websocket"]
+all = ["blackhole", "confluent", "filesystem", "fluvio", "iggy", "impulse", "kafka", "kinesis", "mqtt", "nats", "nexmark", "polling-http", "preview", "rabbitmq", "redis", "single-file", "sse", "stdout", "webhook", "websocket"]
 blackhole = ["dep:arroyo-connector-blackhole"]
 confluent = ["dep:arroyo-connector-confluent"]
 filesystem = ["dep:arroyo-connector-filesystem"]
 fluvio = ["dep:arroyo-connector-fluvio"]
+iggy = ["dep:arroyo-connector-iggy"]
 impulse = ["dep:arroyo-connector-impulse"]
 kafka = ["dep:arroyo-connector-kafka"]
 kinesis = ["dep:arroyo-connector-kinesis"]
@@ -34,6 +35,7 @@ arroyo-connector-blackhole = { path = "../arroyo-connector-blackhole", optional 
 arroyo-connector-confluent = { path = "../arroyo-connector-confluent", optional = true }
 arroyo-connector-filesystem = { path = "../arroyo-connector-filesystem", optional = true }
 arroyo-connector-fluvio = { path = "../arroyo-connector-fluvio", optional = true }
+arroyo-connector-iggy = { path = "../arroyo-connector-iggy", optional = true }
 arroyo-connector-impulse = { path = "../arroyo-connector-impulse", optional = true }
 arroyo-connector-kafka = { path = "../arroyo-connector-kafka", optional = true }
 arroyo-connector-kinesis = { path = "../arroyo-connector-kinesis", optional = true }

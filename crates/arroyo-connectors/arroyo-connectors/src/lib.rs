@@ -11,6 +11,8 @@ pub use arroyo_connector_confluent as confluent;
 pub use arroyo_connector_filesystem as filesystem;
 #[cfg(feature = "fluvio")]
 pub use arroyo_connector_fluvio as fluvio;
+#[cfg(feature = "iggy")]
+pub use arroyo_connector_iggy as iggy;
 #[cfg(feature = "impulse")]
 pub use arroyo_connector_impulse as impulse;
 #[cfg(feature = "kafka")]
@@ -56,6 +58,8 @@ pub fn connectors() -> HashMap<&'static str, Box<dyn ErasedConnector>> {
         Box::new(fluvio::FluvioConnector {}),
         #[cfg(feature = "filesystem")]
         Box::new(filesystem::iceberg::IcebergConnector {}),
+        #[cfg(feature = "iggy")]
+        Box::new(iggy::IggyConnector {}),
         #[cfg(feature = "impulse")]
         Box::new(impulse::ImpulseConnector {}),
         #[cfg(feature = "kafka")]

@@ -1,0 +1,56 @@
+{
+    "type": "object",
+    "title": "IggyTable",
+    "properties": {
+        "stream": {
+            "title": "Stream",
+            "type": "string",
+            "description": "The name or numeric ID of the Iggy stream"
+        },
+        "topic": {
+            "title": "Topic",
+            "type": "string",
+            "description": "The name or numeric ID of the Iggy topic"
+        },
+        "type": {
+            "title": "Table Type",
+            "oneOf": [
+                {
+                    "type": "object",
+                    "title": "Source",
+                    "properties": {
+                        "offset": {
+                            "type": "string",
+                            "description": "The offset to start reading from",
+                            "enum": [
+                                "latest",
+                                "earliest"
+                            ]
+                        }
+                    },
+                    "required": [
+                        "offset"
+                    ],
+                    "additionalProperties": false
+                },
+                {
+                    "type": "object",
+                    "title": "Sink",
+                    "properties": {
+                        "partition_id": {
+                            "type": "integer",
+                            "title": "Partition ID",
+                            "description": "The partition to write to. If not set, batches are spread across all partitions"
+                        }
+                    },
+                    "additionalProperties": false
+                }
+            ]
+        }
+    },
+    "required": [
+        "stream",
+        "topic",
+        "type"
+    ]
+}
