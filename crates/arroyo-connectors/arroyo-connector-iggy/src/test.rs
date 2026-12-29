@@ -1,5 +1,6 @@
 //! The ignored tests need an Iggy server. Set `IGGY_TEST_ENDPOINT` if it is not at
 //! `localhost:8090`, and run them with `cargo test -p arroyo-connector-iggy -- --ignored`.
+//! Set `IGGY_TEST_TLS_CA` to a CA file to run them over TLS.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -14,7 +15,7 @@ use arroyo_operator::context::{
 };
 use arroyo_operator::operator::{ArrowOperator, SourceOperator};
 use arroyo_rpc::df::ArroyoSchema;
-use arroyo_rpc::errors::DataflowError;
+use arroyo_rpc::errors::{DataflowError, RetryHint};
 use arroyo_rpc::formats::{Format, RawStringFormat};
 use arroyo_rpc::grpc::rpc::{
     CheckpointMetadata, OperatorCheckpointMetadata, OperatorMetadata, StopMode,
@@ -38,16 +39,21 @@ use tokio::time::timeout;
 
 use crate::sink::IggySinkFunc;
 use crate::source::IggySourceFunc;
-use crate::{IggyConfig, IggyTable, SourceOffset, TableType, connect, identifier, test_table};
+use crate::{
+    IggyConfig, IggyTable, SourceOffset, TableType, connect, identifier, test_table, tls_enabled,
+};
 
 const STREAM: &str = "arroyo-test";
 
 fn config() -> IggyConfig {
+    let tls_ca = std::env::var("IGGY_TEST_TLS_CA").ok();
     IggyConfig {
         endpoint: std::env::var("IGGY_TEST_ENDPOINT")
             .unwrap_or_else(|_| "localhost:8090".to_string()),
         username: VarStr::new("iggy".to_string()),
         password: VarStr::new("iggy".to_string()),
+        tls_enabled: Some(tls_ca.is_some()),
+        tls_ca: tls_ca.map(VarStr::new),
     }
 }
 
@@ -477,6 +483,41 @@ async fn sink_fails_when_it_cannot_write() {
 
 #[tokio::test]
 #[ignore = "requires an Iggy server"]
+async fn sink_refuses_empty_messages() {
+    let topic = TopicTester::new("empty", 1).await;
+    let (mut sink, mut ctx, _resp_rx) = sink(&topic.topic, None).await;
+
+    let result = sink
+        .process_batch(
+            sink_batch(["".to_string()]),
+            &mut ctx,
+            &mut DummyCollector {},
+        )
+        .await;
+    assert!(matches!(
+        result,
+        Err(DataflowError::ConnectorError {
+            retry: RetryHint::NoRetry,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn tls_ca_requires_tls() {
+    let mut config = IggyConfig {
+        tls_enabled: None,
+        tls_ca: Some(VarStr::new("ca.pem".to_string())),
+        ..config()
+    };
+    assert!(tls_enabled(&config).is_err());
+
+    config.tls_enabled = Some(true);
+    assert!(tls_enabled(&config).unwrap());
+}
+
+#[tokio::test]
+#[ignore = "requires an Iggy server"]
 async fn connection_test_reports_bad_settings() {
     let topic = TopicTester::new("connection", 2).await;
     let table = |topic: &str, partition_id| IggyTable {
@@ -506,4 +547,13 @@ async fn connection_test_reports_bad_settings() {
         ..config()
     };
     assert!(connect(&bad_endpoint).await.is_err());
+
+    // the test server's CA is not a public one
+    if config().tls_ca.is_some() {
+        let untrusted = IggyConfig {
+            tls_ca: None,
+            ..config()
+        };
+        assert!(connect(&untrusted).await.is_err());
+    }
 }

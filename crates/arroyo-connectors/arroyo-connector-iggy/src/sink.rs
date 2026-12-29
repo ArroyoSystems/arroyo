@@ -127,6 +127,14 @@ impl ArrowOperator for IggySinkFunc {
 
         let rows: Vec<_> = self.serializer.serialize(&batch).collect();
         for row in rows {
+            if row.is_empty() {
+                return Err(connector_err!(
+                    User,
+                    NoRetry,
+                    "cannot write an empty message to Iggy; filter out empty and NULL values, or use a format such as json"
+                ));
+            }
+
             if !messages.is_empty()
                 && (messages.len() == MAX_REQUEST_MESSAGES || bytes + row.len() > MAX_REQUEST_BYTES)
             {

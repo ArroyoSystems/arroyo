@@ -21,6 +21,17 @@
             "title": "Password",
             "description": "The password to use for authentication",
             "format": "var-str"
+        },
+        "tls_enabled": {
+            "type": "boolean",
+            "title": "Enable TLS",
+            "description": "Encrypts the connection to the Iggy server. Without it, the username and password are sent unencrypted"
+        },
+        "tls_ca": {
+            "type": "string",
+            "title": "TLS CA",
+            "description": "The path to a CA file to verify the server with. Defaults to well-known public CAs",
+            "format": "var-str"
         }
     },
     "required": [

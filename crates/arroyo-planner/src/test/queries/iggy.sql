@@ -24,6 +24,8 @@ CREATE TABLE results (
     endpoint = 'localhost:8090',
     'auth.username' = 'iggy',
     'auth.password' = '{{ IGGY_PASSWORD }}',
+    'tls.enabled' = 'true',
+    'tls.ca' = '/etc/ssl/iggy-ca.pem',
     stream = 'my-stream',
     topic = 'results',
     'sink.partition_id' = 1,

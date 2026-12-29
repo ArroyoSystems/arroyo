@@ -51,6 +51,8 @@ impl IggyConnector {
             endpoint: options.pull_str("endpoint")?,
             username: VarStr::new(options.pull_str("auth.username")?),
             password: VarStr::new(options.pull_str("auth.password")?),
+            tls_enabled: options.pull_opt_bool("tls.enabled")?,
+            tls_ca: options.pull_opt_str("tls.ca")?.map(VarStr::new),
         })
     }
 
@@ -226,6 +228,8 @@ impl Connector for IggyConnector {
             }
         };
 
+        tls_enabled(&config)?;
+
         let schema = schema
             .map(|s| s.to_owned())
             .ok_or_else(|| anyhow!("no schema defined for Iggy connection"))?;
@@ -303,23 +307,42 @@ fn sink_partition(partition_id: Option<i64>) -> anyhow::Result<Option<u32>> {
         .transpose()
 }
 
+fn tls_enabled(config: &IggyConfig) -> anyhow::Result<bool> {
+    let enabled = config.tls_enabled.unwrap_or(false);
+    if config.tls_ca.is_some() && !enabled {
+        bail!("a TLS CA is set for Iggy, but TLS is not enabled");
+    }
+    Ok(enabled)
+}
+
 async fn connect(config: &IggyConfig) -> anyhow::Result<IggyClient> {
     let credentials = Credentials::UsernamePassword(
         config.username.sub_env_vars()?,
         config.password.sub_env_vars()?.into(),
     );
 
-    let client = IggyClient::builder()
+    let mut builder = IggyClient::builder()
         .with_tcp()
         .with_server_address(config.endpoint.clone())
         .with_auto_sign_in(AutoLogin::Enabled(credentials))
-        .with_no_delay()
+        .with_tls_enabled(tls_enabled(config)?)
+        .with_no_delay();
+    if let Some(ca) = &config.tls_ca {
+        builder = builder.with_tls_ca_file(ca.sub_env_vars()?);
+    }
+
+    let client = builder
         .build()
         .with_context(|| format!("invalid Iggy endpoint '{}'", config.endpoint))?;
 
     timeout(CONNECT_TIMEOUT, client.connect())
         .await
-        .map_err(|_| anyhow!("timed out connecting to Iggy at {}", config.endpoint))?
+        .map_err(|_| {
+            anyhow!(
+                "timed out connecting to Iggy at {}; check the endpoint and the TLS settings",
+                config.endpoint
+            )
+        })?
         .with_context(|| format!("could not connect to Iggy at {}", config.endpoint))?;
 
     Ok(client)
