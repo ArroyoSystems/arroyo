@@ -1,9 +1,6 @@
 dependencies:
-- name: prometheus
-  repository: https://prometheus-community.github.io/helm-charts
-  version: 21.1.2
 - name: postgresql
   repository: https://charts.bitnami.com/bitnami
   version: 12.6.8
-digest: sha256:cda91c8cc63c3f994cf54a9c6957af1e6617b5adf73e2f26afd601391c639c65
-generated: "2023-07-22T15:33:09.406298-07:00"
+digest: sha256:b8d2f88c40bed3cd2468e82f1697a4ad5851b959c3bd55b5771e87ef92debf87
+generated: "2026-12-31T02:32:33.232785742+03:30"
