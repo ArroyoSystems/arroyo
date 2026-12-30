@@ -24,6 +24,7 @@ use tokio::sync::mpsc::channel;
 
 use super::{ConsistencyMode, KafkaSinkFunc};
 use crate::Context;
+use crate::test_util::wait_for_topic;
 use arroyo_connector_common::test::DummyCollector;
 
 pub struct KafkaTopicTester {
@@ -69,6 +70,7 @@ impl KafkaTopicTester {
             )
             .await
             .expect("new topic should be present");
+        wait_for_topic(&admin_client, &self.topic).await;
     }
 
     async fn get_sink_with_writes(&self) -> KafkaSinkWithWrites {
