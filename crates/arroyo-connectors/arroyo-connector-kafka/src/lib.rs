@@ -46,6 +46,8 @@ use arroyo_operator::operator::ConstructedOperator;
 
 mod sink;
 mod source;
+#[cfg(test)]
+mod test_util;
 
 const CONFIG_SCHEMA: &str = include_str!("./profile.json");
 const TABLE_SCHEMA: &str = include_str!("./table.json");
