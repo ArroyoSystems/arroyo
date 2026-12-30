@@ -36,6 +36,7 @@ use tokio::sync::mpsc::{Receiver, Sender, channel};
 
 use super::KafkaSourceFunc;
 use crate::Context;
+use crate::test_util::wait_for_topic;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 struct TestData {
@@ -75,7 +76,8 @@ impl KafkaTopicTester {
                 &AdminOptions::new(),
             )
             .await
-            .expect("deletion should have worked");
+            .expect("creation should have worked");
+        wait_for_topic(&admin_client, &self.topic).await;
     }
     async fn get_source_with_reader(
         &self,
