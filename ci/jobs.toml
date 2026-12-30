@@ -20,6 +20,7 @@ timeout_minutes = 15
 [jobs.clippy]
 run = "ci/clippy.sh"
 stop_if_fails = "build"
+cache = true
 vcpu = 8
 memory_gib = 24
 disk_gb = 40
@@ -28,6 +29,7 @@ timeout_minutes = 60
 # Compiles everything, and uploads it for the jobs below
 [jobs.build]
 run = "ci/build.sh"
+cache = true
 vcpu = 8
 memory_gib = 24
 disk_gb = 40

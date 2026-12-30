@@ -97,6 +97,15 @@ fetch_build() {
   fi
 }
 
+# For jobs with `cache = true`. If later runs will start from this container, delete what they don't
+# need, and leave the database as start_postgres expects to find it.
+prepare_cache() {
+  rm -rf "${BUILD_DIR}"
+  sudo -u postgres dropdb arroyo
+  sudo -u postgres dropuser arroyo
+  service postgresql stop
+}
+
 # run_tests <filter>: run some of the tests that the build job compiled
 run_tests() {
   cargo nextest run --archive-file "${BUILD_DIR}/tests.tar.zst" -E "$1"

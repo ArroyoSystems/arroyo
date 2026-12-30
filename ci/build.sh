@@ -34,3 +34,6 @@ phase "compile tests" compile_tests
 if [ -n "${CI_ARTIFACT_URL:-}" ]; then
   phase "upload" upload_build
 fi
+if [ -n "${CI_SAVE_CACHE:-}" ]; then
+  phase "prepare cache" prepare_cache
+fi
