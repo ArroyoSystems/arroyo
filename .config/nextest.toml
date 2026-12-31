@@ -1,2 +1,7 @@
 [profile.default]
 slow-timeout = { period = "60s", terminate-after = 2 }
+
+# Compiles a UDF from scratch, twice: to check it, and to build it
+[[profile.default.overrides]]
+filter = 'package(integ) and test(=udfs)'
+slow-timeout = { period = "60s", terminate-after = 6 }

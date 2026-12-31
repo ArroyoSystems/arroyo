@@ -2,7 +2,7 @@ use anyhow::bail;
 use std::collections::HashSet;
 use std::env;
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use arroyo_openapi::Client;
 use arroyo_openapi::types::{
@@ -61,7 +61,8 @@ fn get_client() -> Arc<Client> {
     CLIENT
         .get_or_init(|| {
             let client = reqwest::ClientBuilder::new()
-                .timeout(Duration::from_secs(60))
+                // long enough to compile a UDF, which some requests wait for
+                .timeout(Duration::from_secs(180))
                 .build()
                 .unwrap();
             Arc::new(Client::new_with_client(
@@ -456,7 +457,22 @@ async fn create_topic(client: &AdminClient<impl ClientContext>, topic: &str) {
             &AdminOptions::new(),
         )
         .await
-        .expect("deletion should have worked");
+        .expect("creation should have worked");
+
+    // The topic exists once the controller has created it, but it can take the broker a second or so
+    // to find out, especially if it has just started; until then, it's not in the list of topics
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let metadata = client
+            .inner()
+            .fetch_metadata(None, Duration::from_secs(10))
+            .expect("fetching metadata should have worked");
+        if metadata.topics().iter().any(|t| t.name() == topic) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{topic} was never listed");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 async fn delete_topic(client: &AdminClient<impl ClientContext>, topic: &str) {
