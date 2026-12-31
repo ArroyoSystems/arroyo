@@ -21,7 +21,7 @@
   <a href="https://github.com/ArroyoSystems/arroyo/commits">
     <img src="https://img.shields.io/github/commit-activity/m/ArroyoSystems/arroyo" alt="git commit activity" />
   </a>
-  <img alt="CI" src="https://github.com/ArroyoSystems/arroyo/actions/workflows/ci.yml/badge.svg">
+  <img alt="CI" src="https://img.shields.io/github/check-runs/ArroyoSystems/arroyo/master?label=CI">
 
   <a href="https://github.com/ArroyoSystems/arroyo/releases">
     <img alt="GitHub release (latest by date)" src="https://img.shields.io/github/v/release/ArroyoSystems/arroyo?display_name=release">
