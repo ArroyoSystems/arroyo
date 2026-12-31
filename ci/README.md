@@ -2,8 +2,8 @@
 
 These are Arroyo's CI jobs, which run in containers on Cloudflare. The service that runs them, and
 reports the results to GitHub as checks, is in
-[arroyo-oss-ci](https://github.com/ArroyoSystems/arroyo-oss-ci). For now this is a trial that runs next
-to GitHub Actions.
+[arroyo-oss-ci](https://github.com/ArroyoSystems/arroyo-oss-ci). Releases, Docker images and Semgrep
+still run in GitHub Actions.
 
 - **`jobs.toml`** defines the jobs, and how they depend on each other.
 - **`*.sh`** are the jobs, apart from `lib.sh`, which they share.
