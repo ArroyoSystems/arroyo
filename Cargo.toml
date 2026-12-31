@@ -14,6 +14,7 @@ members = [
     "crates/arroyo-connectors/arroyo-connector-rabbitmq",
     "crates/arroyo-connectors/arroyo-connector-kinesis",
     "crates/arroyo-connectors/arroyo-connector-fluvio",
+    "crates/arroyo-connectors/arroyo-connector-iggy",
     "crates/arroyo-connectors/arroyo-connector-polling-http",
     "crates/arroyo-connectors/arroyo-connector-websocket",
     "crates/arroyo-connectors/arroyo-connector-webhook",
