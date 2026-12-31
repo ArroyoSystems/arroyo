@@ -177,13 +177,15 @@ impl ArrowOperator for WatermarkGenerator {
 
         let watermark = from_nanos(kernels::aggregate::min(watermark).unwrap() as u128);
 
-        self.state_cache.max_watermark = self.state_cache.max_watermark.max(watermark);
         if self.idle
             || max_timestamp
                 .duration_since(self.state_cache.last_watermark_emitted_at)
                 .unwrap_or(Duration::ZERO)
                 > self.interval
         {
+            // A late batch can wake an idle input. Reassert the last emitted time
+            // without advancing to a value suppressed by the emission interval.
+            let watermark = self.state_cache.max_watermark.max(watermark);
             debug!(
                 "[{}] Emitting expression watermark {}",
                 ctx.task_info.task_index,
@@ -192,6 +194,7 @@ impl ArrowOperator for WatermarkGenerator {
             collector
                 .broadcast_watermark(Watermark::EventTime(watermark))
                 .await?;
+            self.state_cache.max_watermark = watermark;
             self.state_cache.last_watermark_emitted_at = max_timestamp;
             self.idle = false;
         }
@@ -227,6 +230,139 @@ impl ArrowOperator for WatermarkGenerator {
             collector.broadcast_watermark(Watermark::Idle).await?;
             self.idle = true;
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::TimestampNanosecondArray;
+    use arroyo_rpc::TIMESTAMP_FIELD;
+    use arroyo_types::{ArrowMessage, TaskInfo};
+    use datafusion::physical_expr::expressions::Column;
+
+    #[derive(Default)]
+    struct Output(Vec<ArrowMessage>);
+
+    #[async_trait]
+    impl Collector for Output {
+        async fn collect(&mut self, batch: RecordBatch) -> DataflowResult<()> {
+            self.0.push(ArrowMessage::Data(batch));
+            Ok(())
+        }
+
+        async fn broadcast_watermark(&mut self, watermark: Watermark) -> DataflowResult<()> {
+            self.0
+                .push(ArrowMessage::Signal(SignalMessage::Watermark(watermark)));
+            Ok(())
+        }
+    }
+
+    fn generator() -> WatermarkGenerator {
+        WatermarkGenerator::expression(
+            Duration::from_secs(1),
+            Some(Duration::from_secs(5)),
+            Arc::new(Column::new(TIMESTAMP_FIELD, 0)),
+        )
+    }
+
+    async fn context() -> OperatorContext {
+        let schema = Arc::new(ArroyoSchema::from_fields(vec![]));
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        OperatorContext::new(
+            Arc::new(TaskInfo::for_test("test", "watermark")),
+            None,
+            tx,
+            1,
+            vec![schema.clone()],
+            Some(schema),
+            generator().tables(),
+        )
+        .await
+    }
+
+    fn batch(seconds: &[i64]) -> RecordBatch {
+        let times =
+            TimestampNanosecondArray::from_iter_values(seconds.iter().map(|s| s * 1_000_000_000));
+        RecordBatch::try_new(
+            ArroyoSchema::from_fields(vec![]).schema,
+            vec![Arc::new(times)],
+        )
+        .unwrap()
+    }
+
+    fn event_time(seconds: u64) -> ArrowMessage {
+        ArrowMessage::Signal(SignalMessage::Watermark(Watermark::EventTime(
+            SystemTime::UNIX_EPOCH + Duration::from_secs(seconds),
+        )))
+    }
+
+    #[tokio::test]
+    async fn idle_resume_preserves_event_time() -> DataflowResult<()> {
+        let mut ctx = context().await;
+        let mut op = generator();
+        let mut out = Output::default();
+        op.process_batch(batch(&[60]), &mut ctx, &mut out).await?;
+        op.last_event = SystemTime::now() - Duration::from_secs(10);
+        op.handle_tick(1, &mut ctx, &mut out).await?;
+        op.handle_tick(2, &mut ctx, &mut out).await?;
+        op.process_batch(batch(&[55]), &mut ctx, &mut out).await?;
+        op.process_batch(batch(&[62]), &mut ctx, &mut out).await?;
+
+        assert_eq!(
+            out.0,
+            [
+                ArrowMessage::Data(batch(&[60])),
+                event_time(60),
+                ArrowMessage::Signal(SignalMessage::Watermark(Watermark::Idle)),
+                ArrowMessage::Data(batch(&[55])),
+                event_time(60),
+                ArrowMessage::Data(batch(&[62])),
+                event_time(62),
+            ]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn periodic_watermark_preserves_checkpointed_event_time() -> DataflowResult<()> {
+        let mut ctx = context().await;
+        let mut op = generator();
+        let mut out = Output::default();
+        op.process_batch(batch(&[60]), &mut ctx, &mut out).await?;
+        let barrier = CheckpointBarrier {
+            epoch: 1,
+            min_epoch: 1,
+            timestamp: SystemTime::now(),
+            then_stop: false,
+        };
+        op.handle_checkpoint(barrier, &mut ctx, &mut out).await?;
+
+        // Reload the saved state from the in-memory table into a fresh generator.
+        let mut restored = generator();
+        restored.on_start(&mut ctx).await?;
+        out.0.clear();
+        // The first batch is within the interval. The next one spans the last watermark.
+        restored
+            .process_batch(batch(&[61]), &mut ctx, &mut out)
+            .await?;
+        restored
+            .process_batch(batch(&[55, 63]), &mut ctx, &mut out)
+            .await?;
+        restored
+            .process_batch(batch(&[65]), &mut ctx, &mut out)
+            .await?;
+        assert_eq!(
+            out.0,
+            [
+                ArrowMessage::Data(batch(&[61])),
+                ArrowMessage::Data(batch(&[55, 63])),
+                event_time(60),
+                ArrowMessage::Data(batch(&[65])),
+                event_time(65),
+            ]
+        );
         Ok(())
     }
 }
