@@ -1,6 +1,7 @@
-use crate::grpc::api::ArrowProgram;
-use anyhow::{Result, ensure};
-use std::collections::HashMap;
+use crate::config::PartitionRouting;
+use crate::grpc::api::{ArrowProgram, EdgeType};
+use anyhow::{Result, anyhow, bail, ensure};
+use std::collections::{HashMap, HashSet};
 
 impl ArrowProgram {
     /// Arroyo task parallelism, independent of DataFusion's local partitions.
@@ -20,6 +21,41 @@ impl ArrowProgram {
             *current = value;
         }
         Ok(parallelism)
+    }
+
+    /// Checks that `routing` (by node id) applies to this program: it must only name nodes with
+    /// partitioned input, and nodes that receive it forward must have their inputs' parallelism
+    pub fn validate_partition_routing(
+        &self,
+        routing: &HashMap<u32, PartitionRouting>,
+    ) -> Result<()> {
+        let nodes: HashMap<_, _> = self.nodes.iter().map(|n| (n.node_index, n)).collect();
+        let mut partitioned = HashSet::new();
+        for edge in &self.edges {
+            if edge.edge_type() != EdgeType::Partitioned {
+                continue;
+            }
+            let [source, target] = [edge.source, edge.target].map(|i| {
+                nodes
+                    .get(&i)
+                    .ok_or_else(|| anyhow!("edge references unknown node index {i}"))
+            });
+            let (source, target) = (source?, target?);
+            partitioned.insert(target.node_id);
+
+            ensure!(
+                routing.get(&target.node_id) == Some(&PartitionRouting::Shuffle)
+                    || source.parallelism == target.parallelism,
+                "node {} receives its partitioned input forward, so it must have the parallelism \
+                 of node {} (or use shuffle routing)",
+                target.node_id,
+                source.node_id
+            );
+        }
+        if let Some(id) = routing.keys().find(|id| !partitioned.contains(id)) {
+            bail!("partition routing references node {id}, which has no partitioned input");
+        }
+        Ok(())
     }
 
     /// Apply parallelism overrides in place, leaving unspecified nodes unchanged.

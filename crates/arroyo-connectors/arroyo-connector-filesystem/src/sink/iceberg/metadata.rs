@@ -658,7 +658,6 @@ mod tests {
                     field: "id".to_string(),
                     transform_fn: Transform::Bucket { arg0: 4 },
                 }],
-                ..Default::default()
             },
             "s3://bucket/data/file.parquet".to_string(),
             1234,

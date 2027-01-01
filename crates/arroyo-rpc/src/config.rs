@@ -11,7 +11,7 @@ use log::warn;
 use regex::Regex;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
 use std::fmt::{Debug, Formatter};
 use std::fs;
@@ -610,6 +610,15 @@ pub struct PipelineWorkerConfigs {
     )]
     pub coalescing: Option<CoalescingConfig>,
 
+    /// Routing for the partitioned input of particular operators (like partitioned sinks), by
+    /// node id; operators without an entry receive it forward
+    #[serde(
+        default,
+        with = "node_id_keys",
+        skip_serializing_if = "HashMap::is_empty"
+    )]
+    pub partition_routing: HashMap<u32, PartitionRouting>,
+
     /// Maximum number of checkpoints to keep in history for serving the checkpoint details APIs
     pub checkpoint_details_to_keep: u32,
 
@@ -635,6 +644,45 @@ impl Default for CoalescingConfig {
             max_bytes: 32 * 1024 * 1024,
             max_delay: Duration::from_secs(1).into(),
         }
+    }
+}
+
+/// How rows are routed over a partitioned edge
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum PartitionRouting {
+    /// Each upstream subtask sends to the downstream subtask with the same index
+    #[default]
+    Forward,
+    /// Rows are routed by the hash of the edge's keys, so each partition goes to one downstream
+    /// subtask
+    Shuffle,
+}
+
+/// (De)serializes a map keyed by node id with string keys, which figment requires
+mod node_id_keys {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+    use std::collections::HashMap;
+
+    pub fn serialize<S: Serializer, V: Serialize>(
+        map: &HashMap<u32, V>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(map.iter().map(|(k, v)| (k.to_string(), v)))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>, V: Deserialize<'de>>(
+        deserializer: D,
+    ) -> Result<HashMap<u32, V>, D::Error> {
+        HashMap::<String, V>::deserialize(deserializer)?
+            .into_iter()
+            .map(|(k, v)| {
+                let id = k
+                    .parse()
+                    .map_err(|_| de::Error::custom(format!("invalid node id '{k}'")))?;
+                Ok((id, v))
+            })
+            .collect()
     }
 }
 
@@ -1197,7 +1245,8 @@ impl TlsConfig {
 #[cfg(test)]
 mod tests {
     use crate::config::{
-        Config, DEFAULT_CONFIG, DatabaseType, Scheduler, SchemaName, SqliteConfig, load_config,
+        Config, DEFAULT_CONFIG, DatabaseType, PartitionRouting, Scheduler, SchemaName,
+        SqliteConfig, load_config,
     };
     use figment::{
         Figment,
@@ -1306,6 +1355,22 @@ mod tests {
         assert_eq!(
             *merged.worker.checkpoint.interval,
             std::time::Duration::from_secs(5)
+        );
+
+        // figment keys maps by string, so node ids are read and written as string keys
+        let with_routing = merged
+            .try_merge(&serde_json::json!({ "partition-routing": { "3": "shuffle" } }))
+            .unwrap();
+        assert_eq!(
+            with_routing.worker.partition_routing,
+            std::collections::HashMap::from([(3, PartitionRouting::Shuffle)])
+        );
+        assert_eq!(
+            with_routing
+                .try_merge(&serde_json::json!({}))
+                .unwrap()
+                .worker,
+            with_routing.worker
         );
 
         let encoded = serde_json::to_string(&merged.worker).unwrap();

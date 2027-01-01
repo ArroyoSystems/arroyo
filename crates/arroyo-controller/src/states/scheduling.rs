@@ -400,10 +400,16 @@ impl State for Scheduling {
             )
         }
 
+        let pipeline_config = ctx.config.pipeline_config()?;
+
         ctx.program
             .decoded
             .update_parallelism(&ctx.config.parallelism_overrides)
             .map_err(|e| fatal(format!("invalid parallelism overrides: {e}"), e))?;
+        ctx.program
+            .decoded
+            .validate_partition_routing(&pipeline_config.worker.partition_routing)
+            .map_err(|e| fatal(format!("invalid partition routing: {e}"), e))?;
         let slots_needed = ctx.program.decoded.slots_required();
         self = self.start_workers(ctx, slots_needed).await?;
 
@@ -418,8 +424,6 @@ impl State for Scheduling {
         let mut workers = HashMap::new();
         let worker_connects = Arc::new(Mutex::new(HashMap::new()));
         let mut handles = vec![];
-
-        let pipeline_config = ctx.config.pipeline_config()?;
 
         let start = Instant::now();
         loop {
