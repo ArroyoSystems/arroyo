@@ -319,7 +319,11 @@ fn set_internal_parallelism(graph: &mut Graph<LogicalNode, LogicalEdge>, paralle
             }
         }
         for edge in edges_to_make_shuffle {
-            graph.edge_weight_mut(edge).unwrap().edge_type = LogicalEdgeType::Shuffle;
+            let edge = graph.edge_weight_mut(edge).unwrap();
+            // a partitioned edge must stay partitioned for its sink to receive grouped input
+            if edge.edge_type != LogicalEdgeType::Partitioned {
+                edge.edge_type = LogicalEdgeType::Shuffle;
+            }
         }
     }
 }

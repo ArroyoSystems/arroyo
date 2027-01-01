@@ -4,6 +4,7 @@ use arrow::json::{Writer, WriterBuilder};
 use arroyo_formats::json::encoders::ArroyoEncoderFactory;
 use arroyo_operator::context::{Collector, OperatorContext};
 use arroyo_operator::operator::ArrowOperator;
+use arroyo_operator::partitioned::PartitionedBatch;
 use arroyo_rpc::config::config;
 use arroyo_rpc::controller_client;
 use arroyo_rpc::errors::DataflowResult;
@@ -46,6 +47,17 @@ impl ArrowOperator for PreviewSink {
                 .expect("could not connect to controller"),
         );
         Ok(())
+    }
+
+    async fn process_partitioned(
+        &mut self,
+        batch: PartitionedBatch,
+        ctx: &mut OperatorContext,
+        collector: &mut dyn Collector,
+    ) -> DataflowResult<()> {
+        // previews replace partitioned sinks, but don't need their input grouped
+        self.process_batch(batch.data().clone(), ctx, collector)
+            .await
     }
 
     async fn process_batch(

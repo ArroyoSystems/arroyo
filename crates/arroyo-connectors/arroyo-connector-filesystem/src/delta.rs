@@ -101,13 +101,7 @@ impl Connector for DeltaLakeConnector {
                     .partition_expr(&schema.arroyo_schema().schema)?
                     .map(|p| vec![p]);
 
-                let partitioner = if partitioning.shuffle_by_partition.enabled {
-                    exprs
-                } else {
-                    None
-                };
-
-                (description, ConnectionType::Sink, partitioner)
+                (description, ConnectionType::Sink, exprs)
             }
         };
 

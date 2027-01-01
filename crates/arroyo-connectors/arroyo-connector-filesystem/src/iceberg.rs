@@ -223,10 +223,7 @@ impl Connector for IcebergConnector {
             sink.partitioning.as_partition_spec(ischema.into())?;
         }
 
-        let mut partitioning = sink.partitioning.partition_expr(&arrow_schema)?;
-        if !sink.partitioning.shuffle_by_partition.enabled {
-            partitioning = None;
-        };
+        let partitioning = sink.partitioning.partition_expr(&arrow_schema)?;
 
         let format = schema
             .format

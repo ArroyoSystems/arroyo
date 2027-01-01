@@ -1,3 +1,4 @@
+use arrow::array::ArrayRef;
 use arrow::record_batch::RecordBatch;
 use arroyo_operator::context::OperatorContext;
 use arroyo_operator::partitioned::PartitionedBatch;
@@ -6,9 +7,8 @@ use arroyo_storage::StorageProvider;
 use arroyo_types::TaskInfo;
 use async_trait::async_trait;
 use bincode::{Decode, Encode};
-use datafusion::physical_expr::PhysicalExpr;
 use std::io::ErrorKind;
-use std::{collections::HashMap, fs::create_dir_all, io, path::Path, sync::Arc, time::SystemTime};
+use std::{collections::HashMap, fs::create_dir_all, io, path::Path, time::SystemTime};
 use tokio::{fs::OpenOptions, io::AsyncWriteExt};
 use tracing::debug;
 use ulid::Ulid;
@@ -21,7 +21,7 @@ use super::{
 use crate::config::NamingConfig;
 use crate::sink::delta::load_or_create_table;
 use crate::sink::iceberg::metadata::IcebergFileMetadata;
-use crate::sink::partitioning::{Partitioner, PartitionerMode};
+use crate::sink::partitioning::PartitionerMode;
 use crate::{TableFormat, config, sink::two_phase_committer::TwoPhaseCommitter};
 use arrow::row::OwnedRow;
 use arroyo_rpc::errors::{DataflowError, DataflowResult};
@@ -34,7 +34,6 @@ pub struct LocalFileSystemWriter<V: LocalWriter> {
     next_file_index: usize,
     subtask_id: usize,
     partitioner_mode: PartitionerMode,
-    partitioner: Option<Arc<Partitioner>>,
     finished_files: Vec<FilePreCommit>,
     rolling_policies: Vec<RollingPolicy>,
     table_properties: config::FileSystemSink,
@@ -72,7 +71,6 @@ impl<V: LocalWriter> LocalFileSystemWriter<V> {
             final_dir,
             next_file_index: 0,
             subtask_id: 0,
-            partitioner: None,
             finished_files: Vec::new(),
             format,
             rolling_policies: RollingPolicy::from_file_settings(&table_properties),
@@ -86,7 +84,11 @@ impl<V: LocalWriter> LocalFileSystemWriter<V> {
         TwoPhaseCommitterOperator::new(writer)
     }
 
-    fn get_or_insert_writer(&mut self, partition: &Option<OwnedRow>) -> &mut V {
+    fn get_or_insert_writer(
+        &mut self,
+        partition: &Option<OwnedRow>,
+        key_values: Option<&[ArrayRef]>,
+    ) -> &mut V {
         let filename_strategy = self.file_naming.strategy.unwrap_or_default();
 
         if !self.writers.contains_key(partition) {
@@ -106,8 +108,8 @@ impl<V: LocalWriter> LocalFileSystemWriter<V> {
                 self.file_naming.suffix.as_ref().unwrap(),
             );
 
-            if let Some(partition) = partition
-                && let Some(hive) = self.partitioner.as_ref().unwrap().hive_path(partition)
+            if let Some(key_values) = key_values
+                && let Some(hive) = self.partitioner_mode.hive_path(key_values)
             {
                 filename = format!("{hive}/{filename}");
             }
@@ -278,38 +280,19 @@ impl<V: LocalWriter + Send + 'static> TwoPhaseCommitter for LocalFileSystemWrite
             TableFormat::Iceberg { .. } => todo!(),
         });
 
-        self.partitioner = Some(Arc::new(Partitioner::new(
-            self.partitioner_mode.clone(),
-            &schema.schema,
-        )?));
-
         self.schema = Some(schema);
 
         Ok(())
     }
 
     async fn insert_batch(&mut self, batch: RecordBatch) -> DataflowResult<()> {
-        let partitioner = self.partitioner.as_ref().unwrap();
-        if partitioner.is_partitioned() {
-            for (partition, batch) in partitioner.partition(&batch)? {
-                let writer = self.get_or_insert_writer(&Some(partition));
-                writer.write_batch(&batch)?;
-            }
-        } else {
-            let writer = self.get_or_insert_writer(&None);
-            writer.write_batch(&batch)?;
-        }
-
+        self.get_or_insert_writer(&None, None).write_batch(&batch)?;
         Ok(())
-    }
-
-    fn partition_exprs(&self) -> Option<Vec<Arc<dyn PhysicalExpr>>> {
-        self.partitioner.as_ref()?.partition_exprs()
     }
 
     async fn insert_partitioned(&mut self, batch: PartitionedBatch) -> DataflowResult<()> {
         for partition in batch.iter() {
-            self.get_or_insert_writer(&Some(partition.key.owned()))
+            self.get_or_insert_writer(&Some(partition.key.owned()), Some(&partition.key_values))
                 .write_batch(&partition.batch)?;
         }
         Ok(())

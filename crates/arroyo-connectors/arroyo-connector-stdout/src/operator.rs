@@ -4,6 +4,7 @@ use tokio::io::{AsyncWriteExt, BufWriter, Stdout};
 
 use arroyo_operator::context::{Collector, OperatorContext};
 use arroyo_operator::operator::ArrowOperator;
+use arroyo_operator::partitioned::PartitionedBatch;
 use arroyo_rpc::errors::DataflowResult;
 use arroyo_types::SignalMessage;
 
@@ -16,6 +17,18 @@ pub struct StdoutSink {
 impl ArrowOperator for StdoutSink {
     fn name(&self) -> String {
         "Stdout".to_string()
+    }
+
+    async fn process_partitioned(
+        &mut self,
+        batch: PartitionedBatch,
+        ctx: &mut OperatorContext,
+        collector: &mut dyn Collector,
+    ) -> DataflowResult<()> {
+        // as a default sink, previews put this in place of partitioned sinks, but it doesn't
+        // need its input grouped
+        self.process_batch(batch.data().clone(), ctx, collector)
+            .await
     }
 
     async fn process_batch(

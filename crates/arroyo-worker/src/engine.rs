@@ -255,10 +255,15 @@ impl Program {
                 .map(|edge| edge.weight().schema.clone())
                 .next();
 
+            // an operator's input is partitioned when its incoming edges are
+            let partitioned = logical
+                .edges_directed(idx, Direction::Incoming)
+                .any(|edge| edge.weight().edge_type == LogicalEdgeType::Partitioned);
+
             let in_queue_count = logical
                 .edges_directed(idx, Direction::Incoming)
                 .map(|edge| match edge.weight().edge_type {
-                    LogicalEdgeType::Forward => 1,
+                    LogicalEdgeType::Forward | LogicalEdgeType::Partitioned => 1,
                     LogicalEdgeType::Shuffle
                     | LogicalEdgeType::LeftJoin
                     | LogicalEdgeType::RightJoin => {
@@ -291,6 +296,7 @@ impl Program {
                         parallelism as u32,
                         in_queue_count,
                         in_schemas.clone(),
+                        partitioned,
                         out_schema.clone(),
                         checkpoint_metadata.as_ref(),
                         file_path_layout.clone(),
@@ -325,7 +331,7 @@ impl Program {
             assert_ne!(to_nodes.len(), 0, "failed to find to nodes");
 
             match edge.edge_type {
-                LogicalEdgeType::Forward => {
+                LogicalEdgeType::Forward | LogicalEdgeType::Partitioned => {
                     if from_nodes.len() != to_nodes.len() && !from_nodes.is_empty() {
                         panic!(
                             "cannot create a forward connection between nodes of different parallelism"
@@ -817,6 +823,7 @@ pub async fn construct_node(
     parallelism: u32,
     input_partitions: u32,
     in_schemas: Vec<Arc<ArroyoSchema>>,
+    partitioned: bool,
     out_schema: Option<Arc<ArroyoSchema>>,
     restore_from: Option<&MetadataOrManifest>,
     file_path_layout: CheckpointFilePathLayout,
@@ -891,7 +898,16 @@ pub async fn construct_node(
             .await;
 
             if cur.is_none() {
-                head = Some(ChainedOperator::new(op, ctx));
+                let mut chained = ChainedOperator::new(op, ctx);
+                if partitioned {
+                    chained.configure_partitioned_input().unwrap_or_else(|e| {
+                        panic!(
+                            "Failed to configure partitioned input for {}: {e:?}",
+                            node.operator_id
+                        )
+                    });
+                }
+                head = Some(chained);
                 cur = head.as_mut();
                 input_partitions = 1;
             } else {

@@ -96,6 +96,12 @@ impl SinkExtension {
         })
     }
 
+    /// Whether the sink's input is partitioned by the table's partition expressions, which
+    /// `maybe_add_key_extension_to_sink` computes as the input's key
+    pub fn is_partitioned(&self) -> bool {
+        self.table.partition_exprs().is_some_and(|e| !e.is_empty())
+    }
+
     // The input to a sink needs to be a non-transparent logical plan extension.
     // If it isn't, wrap the input in a RemoteTableExtension.
     pub fn add_remote_if_necessary(schema: &DFSchemaRef, input: &mut Arc<LogicalPlan>) {
@@ -180,11 +186,24 @@ impl ArroyoExtension for SinkExtension {
             1,
         );
 
+        let edge_type = if self.is_partitioned() {
+            if input_schemas
+                .iter()
+                .any(|s| s.storage_keys().is_none_or(|k| k.is_empty()) || *s != input_schemas[0])
+            {
+                return plan_err!(
+                    "inputs to partitioned sink '{}' must have the same keyed schema",
+                    self.name
+                );
+            }
+            LogicalEdgeType::Partitioned
+        } else {
+            LogicalEdgeType::Forward
+        };
+
         let edges = input_schemas
             .into_iter()
-            .map(|input_schema| {
-                LogicalEdge::project_all(LogicalEdgeType::Forward, (*input_schema).clone())
-            })
+            .map(|input_schema| LogicalEdge::project_all(edge_type, (*input_schema).clone()))
             .collect();
         Ok(NodeWithIncomingEdges { node, edges })
     }

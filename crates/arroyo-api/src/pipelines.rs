@@ -342,7 +342,8 @@ pub(crate) async fn create_pipeline_int(
     if is_preview {
         let default_sink = default_sink(&effective_pipeline_config.compiler);
         // in Preview, we either replace sinks with a preview sink, or add a preview sink
-        // next to them depending on the `enable_sinks` option
+        // next to them depending on the `enable_sinks` option. Either way the preview sink
+        // takes the original's incoming edges, which may be partitioned.
         let g = &mut compiled.program.graph;
         for idx in g.node_indices() {
             let should_replace = {

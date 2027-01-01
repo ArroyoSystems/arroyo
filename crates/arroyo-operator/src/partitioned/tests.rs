@@ -4,17 +4,21 @@ use arrow::array::{
     StringBuilder, StructArray, UInt32Array,
 };
 use arrow::compute::take_record_batch;
-use arrow::datatypes::{Field, Int32Type, Int64Type};
-use datafusion::physical_expr::expressions::Column;
+use arrow::datatypes::{Field, Int32Type, Int64Type, Schema};
+use std::sync::Arc;
 use std::time::Duration;
 
-fn limits(max_bytes: usize) -> CoalescingConfig {
-    CoalescingConfig {
+fn limits(max_bytes: usize) -> Option<CoalescingConfig> {
+    Some(CoalescingConfig {
         enabled: true,
         max_rows: 1000,
         max_bytes,
         max_delay: Duration::from_secs(1).into(),
-    }
+    })
+}
+
+fn keyed(schema: Arc<Schema>, key: usize) -> ArroyoSchema {
+    ArroyoSchema::new_keyed(schema, 0, vec![key])
 }
 
 fn schema() -> Arc<Schema> {
@@ -46,7 +50,9 @@ fn layout(batch: &PartitionedBatch) -> Vec<(Option<i32>, Vec<i64>)> {
     batch
         .iter()
         .map(|p| {
-            let k = p.batch.column(1).as_primitive::<Int32Type>();
+            // the key column is removed from the partition's rows
+            assert_eq!(p.batch.num_columns(), 2);
+            let k = p.key_values[0].as_primitive::<Int32Type>();
             let seqs = p.batch.column(0).as_primitive::<Int64Type>().values();
             (k.is_valid(0).then(|| k.value(0)), seqs.to_vec())
         })
@@ -55,12 +61,7 @@ fn layout(batch: &PartitionedBatch) -> Vec<(Option<i32>, Vec<i64>)> {
 
 #[test]
 fn flush_empties_the_buffer() {
-    let mut input = PartitionedInput::new(
-        &schema(),
-        vec![Arc::new(Column::new("k", 1))],
-        limits(1 << 30),
-    )
-    .unwrap();
+    let mut input = PartitionedInput::new(&keyed(schema(), 1), limits(1 << 30)).unwrap();
     assert!(input.push(piece(0, &[Some(1), Some(2)])).unwrap().is_none());
     assert!(input.push(piece(2, &[Some(1)])).unwrap().is_none());
     assert_eq!(
@@ -74,6 +75,22 @@ fn flush_empties_the_buffer() {
         layout(&input.flush().unwrap().unwrap()),
         vec![(Some(2), vec![3]), (Some(3), vec![4])]
     );
+    assert!(input.flush().unwrap().is_none());
+}
+
+#[test]
+fn groups_each_batch_without_coalescing() {
+    let mut input = PartitionedInput::new(&keyed(schema(), 1), None).unwrap();
+    assert_eq!(
+        layout(
+            &input
+                .push(piece(0, &[Some(1), Some(2), Some(1)]))
+                .unwrap()
+                .unwrap()
+        ),
+        vec![(Some(1), vec![0, 2]), (Some(2), vec![1])]
+    );
+    assert!(input.deadline().is_none());
     assert!(input.flush().unwrap().is_none());
 }
 
@@ -114,12 +131,7 @@ fn sliced_batch_memory_size_scales_with_slice_not_parent() {
 
     // Pushing 16-row slices into PartitionedInput with a 16KB byte cap should coalesce
     // multiple slices rather than flushing immediately on the first slice.
-    let mut input = PartitionedInput::new(
-        &schema,
-        vec![Arc::new(Column::new("id", 0))],
-        limits(16 * 1024),
-    )
-    .unwrap();
+    let mut input = PartitionedInput::new(&keyed(schema, 0), limits(16 * 1024)).unwrap();
     assert!(input.push(full.slice(0, 16)).unwrap().is_none());
     assert!(input.push(full.slice(16, 16)).unwrap().is_none());
     assert_eq!(input.flush().unwrap().unwrap().num_rows(), 32);
@@ -190,12 +202,7 @@ fn list_batch(n: usize) -> RecordBatch {
 fn multi_key_flush_groups_list_columns() {
     let n = 100;
     let full = list_batch(n);
-    let mut input = PartitionedInput::new(
-        &full.schema(),
-        vec![Arc::new(Column::new("k", 0))],
-        limits(1 << 30),
-    )
-    .unwrap();
+    let mut input = PartitionedInput::new(&keyed(full.schema(), 0), limits(1 << 30)).unwrap();
     // uneven zero-copy slices, so pieces start at non-zero offsets into shared list buffers
     for (start, len) in [(0, 13), (13, 40), (53, 1), (54, 46)] {
         assert!(input.push(full.slice(start, len)).unwrap().is_none());
@@ -203,10 +210,11 @@ fn multi_key_flush_groups_list_columns() {
     let grouped = input.flush().unwrap().unwrap();
     assert_eq!(grouped.num_partitions(), 2);
 
-    // key 1 (even rows) then key 2 (odd rows), each in arrival order
+    // key 1 (even rows) then key 2 (odd rows), each in arrival order, without the key column
     let order =
         UInt32Array::from_iter_values((0..n as u32).step_by(2).chain((1..n as u32).step_by(2)));
-    assert_eq!(grouped.data, take_record_batch(&full, &order).unwrap());
+    let expected = take_record_batch(&full, &order).unwrap();
+    assert_eq!(grouped.data, expected.project(&[1, 2, 3]).unwrap());
     assert_eq!(grouped.offsets, vec![0, n / 2, n]);
 }
 
