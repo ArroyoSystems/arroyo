@@ -5,9 +5,13 @@ use arroyo_connectors::{
     EmptyConfig,
     nexmark::{NexmarkConnector, NexmarkTable},
 };
-use arroyo_datastream::logical::LogicalEdgeType;
+use arroyo_datastream::logical::{LogicalEdgeType, OperatorName};
 use arroyo_operator::connector::Connector;
+use arroyo_rpc::df::ArroyoSchema;
+use arroyo_rpc::grpc::api::ExpressionWatermarkConfig;
 use arroyo_udf_host::parse::NullableType;
+use prost::Message;
+use rstest::rstest;
 use test_log::test;
 
 use crate::{ArroyoSchemaProvider, SqlConfig, parse_and_get_program};
@@ -58,6 +62,66 @@ async fn test_udf() {
     parse_and_get_program(sql, schema_provider, SqlConfig::default())
         .await
         .unwrap();
+}
+
+#[rstest]
+#[case::per_source(
+    ", idle_micros = 2000000",
+    ", idle_micros = 5000000",
+    Some(2_000_000),
+    Some(5_000_000)
+)]
+#[case::default_and_disabled("", ", idle_micros = 0", Some(300_000_000), None)]
+#[case::non_positive(", idle_micros = 0", ", idle_micros = '-1'", None, None)]
+#[tokio::test]
+async fn test_watermark_idle_time_per_source(
+    #[case] orders_option: &str,
+    #[case] users_option: &str,
+    #[case] orders_idle: Option<u64>,
+    #[case] users_idle: Option<u64>,
+) {
+    let sql = format!(
+        r#"
+        create table orders (order_id int) with (
+            connector = 'single_file', type = 'source', format = 'json',
+            path = 'orders.json'{orders_option}
+        );
+        create table users (user_id int) with (
+            connector = 'single_file', type = 'source', format = 'json',
+            path = 'users.json'{users_option}
+        );
+        select order_id as id from orders union all select user_id as id from users;
+        "#
+    );
+    let program = parse_and_get_program(&sql, get_test_schema_provider(), SqlConfig::default())
+        .await
+        .unwrap()
+        .program;
+
+    let watermarks = program
+        .graph
+        .node_weights()
+        .flat_map(|node| node.operator_chain.iter())
+        .filter(|(op, _)| op.operator_name == OperatorName::ExpressionWatermark);
+    let mut idle_times = Vec::new();
+    for (op, _) in watermarks {
+        let config = ExpressionWatermarkConfig::decode(op.operator_config.as_slice()).unwrap();
+        let input = ArroyoSchema::try_from(config.input_schema.unwrap()).unwrap();
+        assert_eq!(config.period_micros, 1_000_000);
+        idle_times.push((
+            input.schema.field(0).name().clone(),
+            config.idle_time_micros,
+        ));
+    }
+
+    idle_times.sort_unstable();
+    assert_eq!(
+        idle_times,
+        [
+            ("order_id".to_string(), orders_idle),
+            ("user_id".to_string(), users_idle)
+        ]
+    );
 }
 
 /// Returns the names of the fields each shuffle edge in the planned program routes on

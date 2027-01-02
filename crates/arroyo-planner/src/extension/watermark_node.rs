@@ -13,6 +13,7 @@ use datafusion_proto::physical_plan::DefaultPhysicalExtensionCodec;
 use datafusion_proto::physical_plan::to_proto::serialize_physical_expr;
 use prost::Message;
 use std::fmt::Formatter;
+use std::time::Duration;
 
 pub(crate) const WATERMARK_NODE_NAME: &str = "WatermarkNode";
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -21,6 +22,7 @@ pub struct WatermarkNode {
     pub qualifier: TableReference,
     pub watermark_expression: Expr,
     pub schema: DFSchemaRef,
+    idle_time: Option<Duration>,
     timestamp_index: usize,
 }
 
@@ -29,6 +31,7 @@ multifield_partial_ord!(
     input,
     qualifier,
     watermark_expression,
+    idle_time,
     timestamp_index
 );
 
@@ -71,6 +74,7 @@ impl UserDefinedLogicalNodeCore for WatermarkNode {
             qualifier: self.qualifier.clone(),
             watermark_expression: exprs.into_iter().next().unwrap(),
             schema: self.schema.clone(),
+            idle_time: self.idle_time,
             timestamp_index,
         })
     }
@@ -95,7 +99,7 @@ impl ArroyoExtension for WatermarkNode {
             OperatorName::ExpressionWatermark,
             ExpressionWatermarkConfig {
                 period_micros: 1_000_000,
-                idle_time_micros: None,
+                idle_time_micros: self.idle_time.map(|t| t.as_micros() as u64),
                 expression: expression.encode_to_vec(),
                 input_schema: Some(self.arroyo_schema().into()),
             }
@@ -121,6 +125,7 @@ impl WatermarkNode {
         input: LogicalPlan,
         qualifier: TableReference,
         watermark_expression: Expr,
+        idle_time: Option<Duration>,
     ) -> Result<Self> {
         let schema = add_timestamp_field(input.schema().clone(), Some(qualifier.clone()))?;
         let timestamp_index = schema
@@ -131,6 +136,7 @@ impl WatermarkNode {
             qualifier,
             watermark_expression,
             schema,
+            idle_time,
             timestamp_index,
         })
     }
